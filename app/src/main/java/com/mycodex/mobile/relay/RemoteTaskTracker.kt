@@ -1,6 +1,8 @@
 package com.mycodex.mobile.relay
 
 import com.mycodex.mobile.coding.CodingRemoteMode
+import com.mycodex.mobile.notifications.goalNotificationTitle
+import com.mycodex.mobile.notifications.suppressGoalTurnNotification
 
 internal enum class RemoteTaskEventAction {
     Ignore,
@@ -25,7 +27,15 @@ internal class RemoteTaskTracker {
         tasks.remove(RemoteTaskKey(mode, sessionId))
     }
 
+    fun observeRunning(mode: CodingRemoteMode, sessionId: String) {
+        val key = RemoteTaskKey(mode, sessionId)
+        if (!tasks.containsKey(key)) tasks[key] = null
+    }
+
+    fun pendingTasks(): List<Pair<CodingRemoteMode, String>> = tasks.keys.map { it.mode to it.sessionId }
+
     fun handle(event: RemoteEventPayload): RemoteTaskEventAction {
+        if (suppressGoalTurnNotification(event)) return RemoteTaskEventAction.Ignore
         val sessionId = event.payload.optString("sessionId")
         val task = tasks.keys.firstOrNull { it.sessionId == sessionId && event.eventType.startsWith("${it.mode.eventPrefix}.") }
             ?: return RemoteTaskEventAction.Ignore
@@ -33,9 +43,10 @@ internal class RemoteTaskTracker {
             task.mode.event("session.updated") -> RemoteTaskEventAction.Refresh
             task.mode.event("message.completed") -> RemoteTaskEventAction.Vibrate
             task.mode.event("message.failed") -> RemoteTaskEventAction.Stop
+            task.mode.event("goal.updated") -> if (goalNotificationTitle(event) != null) RemoteTaskEventAction.Vibrate else RemoteTaskEventAction.Ignore
             else -> return RemoteTaskEventAction.Ignore
         }
-        if (action != RemoteTaskEventAction.Refresh) {
+        if (action != RemoteTaskEventAction.Refresh && action != RemoteTaskEventAction.Ignore) {
             tasks.remove(task)
         }
         return action
@@ -46,6 +57,7 @@ internal class RemoteTaskTracker {
         sessionId: String,
         latestAssistantMessageId: String?,
         generating: Boolean?,
+        notifyOnEnd: Boolean = false,
     ): RemoteTaskEventAction {
         val task = RemoteTaskKey(mode, sessionId)
         if (!tasks.containsKey(task)) {
@@ -60,7 +72,7 @@ internal class RemoteTaskTracker {
         }
         if (generating == false) {
             tasks.remove(task)
-            return RemoteTaskEventAction.Stop
+            return if (notifyOnEnd && latestAssistantMessageId != null) RemoteTaskEventAction.Vibrate else RemoteTaskEventAction.Stop
         }
         return RemoteTaskEventAction.Ignore
     }

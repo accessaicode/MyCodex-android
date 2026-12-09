@@ -20,7 +20,10 @@ internal object NotificationSoundEventPolicy {
     fun cueFor(
         event: RemoteEventPayload,
         settings: NotificationSoundSettings,
-    ): NotificationSoundCue? = when (event.eventType) {
+    ): NotificationSoundCue? = when {
+        suppressGoalTurnNotification(event) -> null
+        goalNotificationTitle(event) != null -> NotificationSoundCue.TurnCompleted.takeIf { settings.turnCompletedEnabled }
+        else -> when (event.eventType) {
         // Approvals and questions share one cue and switch, matching the Windows client.
         "approval.requested",
         "tool.input.requested",
@@ -38,6 +41,7 @@ internal object NotificationSoundEventPolicy {
         }
 
         else -> null
+        }
     }
 }
 
@@ -57,7 +61,8 @@ internal class NotificationSoundEventDeduplicator(
     private val recentKeys = LinkedHashSet<String>()
 
     fun shouldPlay(event: RemoteEventPayload): Boolean {
-        val identity = event.payload.optString("requestId").takeIf(String::isNotBlank)
+        val identity = event.payload.optString("goalEventId").takeIf(String::isNotBlank)
+            ?: event.payload.optString("requestId").takeIf(String::isNotBlank)
             ?: event.payload.optString("turnId").takeIf(String::isNotBlank)
             ?: event.operationId?.takeIf(String::isNotBlank)
             ?: event.requestId?.takeIf(String::isNotBlank)

@@ -9,6 +9,19 @@ import org.junit.Test
 
 class RemoteTaskTrackerTest {
     @Test
+    fun reconnectAfterStreamingSameMessageStillReportsTaskEndingOnce() {
+        val tracker = RemoteTaskTracker()
+        tracker.observeRunning(CodingRemoteMode.Coding, "session_a")
+        tracker.handleSnapshot(CodingRemoteMode.Coding, "session_a", "streaming_message", true, notifyOnEnd = true)
+        tracker.observeRunning(CodingRemoteMode.Coding, "session_a")
+        assertEquals(RemoteTaskEventAction.Vibrate,
+            tracker.handleSnapshot(CodingRemoteMode.Coding, "session_a", "streaming_message", false, notifyOnEnd = true))
+        assertFalse(tracker.hasTasks)
+        assertEquals(RemoteTaskEventAction.Ignore,
+            tracker.handleSnapshot(CodingRemoteMode.Coding, "session_a", "streaming_message", false, notifyOnEnd = true))
+    }
+
+    @Test
     fun completedMessageVibratesOnceAndRemovesTask() {
         val tracker = RemoteTaskTracker()
         tracker.add(CodingRemoteMode.Coding, "session_a", "assistant_old")

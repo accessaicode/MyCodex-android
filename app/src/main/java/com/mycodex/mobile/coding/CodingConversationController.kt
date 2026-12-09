@@ -17,6 +17,7 @@ class CodingConversationController(
 ) {
     private val mutableState = MutableStateFlow(CodingConversationState())
     private var started = false
+    private var foreground = true
     private var lifecycleGeneration = 0L
     private var eventJob: Job? = null
     private var loadJob: Job? = null
@@ -249,7 +250,27 @@ class CodingConversationController(
         started = false
     }
 
+    fun setForeground(active: Boolean) {
+        if (foreground == active) return
+        foreground = active
+        if (active) {
+            if (started) requestMessageRefresh()
+        } else {
+            // Keep in-flight sends and their draft acknowledgements; only suspend display reads.
+            loadJob?.cancel()
+            pageLoadJob?.cancel()
+            tailRefreshJob?.cancel()
+            loadJob = null
+            pageLoadJob = null
+            tailRefreshJob = null
+            refreshQueued = false
+            tailRefreshQueued = false
+            mutableState.value = mutableState.value.copy(loading = false, loadingOlder = false, loadingNewer = false)
+        }
+    }
+
     private fun requestMessageRefresh() {
+        if (!foreground) return
         if (loadJob?.isActive == true) {
             refreshQueued = true
             return
@@ -264,6 +285,7 @@ class CodingConversationController(
     }
 
     private fun requestTailRefresh() {
+        if (!foreground) return
         if (tailRefreshJob?.isActive == true) {
             tailRefreshQueued = true
             return
@@ -369,6 +391,7 @@ class CodingConversationController(
         viewportAnchor: CodingPagingViewportAnchor? = null,
         operation: suspend () -> CodingMessagePageResult,
     ) {
+        if (!foreground) return
         val current = mutableState.value
         if (current.loading || current.sending) return
         pageLoadJob = scope.launch {

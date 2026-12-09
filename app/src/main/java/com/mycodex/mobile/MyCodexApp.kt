@@ -66,6 +66,7 @@ import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.mycodex.mobile.account.UserCenterPage
 import com.mycodex.mobile.account.UserCenterRepository
@@ -128,6 +129,8 @@ import androidx.compose.runtime.snapshotFlow
 import org.json.JSONObject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import com.mycodex.mobile.notifications.NotificationDestination
+import com.mycodex.mobile.relay.RemoteTaskForegroundService
 
 @Composable
 internal fun MyCodexApp(
@@ -135,11 +138,15 @@ internal fun MyCodexApp(
     onThemeModeSelected: (ThemeMode) -> Boolean,
     themeFocusRequest: ThemeFocusRequest? = null,
     onThemeFocusRestored: () -> Unit = {},
+    notificationDestination: NotificationDestination? = null,
+    onNotificationDestinationConsumed: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val application = context.applicationContext as MyCodexApplication
     val notificationSounds = remember(application) { application.notificationSounds }
+    val backgroundSettings by application.backgroundNotifications.settings.collectAsState()
+    var notificationOpenError by remember { mutableStateOf<String?>(null) }
     val updateController = remember(application) { application.androidUpdates }
     val updateState by updateController.state.collectAsState()
     var notificationSoundSettings by remember {
@@ -225,6 +232,15 @@ internal fun MyCodexApp(
         UserCenterRepository(codingConnectionManager)
     }
     val appScope = rememberCoroutineScope()
+
+    LaunchedEffect(currentDevice?.hostId, codingSessionId, officeSessionId) {
+        application.backgroundNotifications.selectSessions(currentDevice?.hostId, codingSessionId, officeSessionId)
+    }
+    LaunchedEffect(backgroundSettings.enabled, selectionState.generation, selectionState.connected) {
+        if (backgroundSettings.enabled && application.notificationForeground && !selectionState.switching) {
+            RemoteTaskForegroundService.updateMonitoring(context)
+        }
+    }
 
     fun saveCurrentWorkspace(durable: Boolean = true) {
         check(codingTransient.workspaceRestored && officeTransient.workspaceRestored) { "workspace_state_unavailable" }
@@ -419,11 +435,14 @@ internal fun MyCodexApp(
     }
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        if (backgroundSettings.enabled) RemoteTaskForegroundService.updateMonitoring(context)
         foregroundResumeCount += 1
         if (foregroundResumeCount > 1) {
             codingConnectionManager?.let { manager ->
                 appScope.launch {
-                    manager.reconnectForForegroundEvents()
+                    // Keep the monitored channel alive while a notification opens its conversation.
+                    if (backgroundSettings.enabled) manager.connectForForegroundEvents()
+                    else manager.reconnectForForegroundEvents()
                     foregroundRefreshToken += 1
                 }
             }
@@ -451,11 +470,13 @@ internal fun MyCodexApp(
         }
     }
 
-    LaunchedEffect(codingConnectionManager, secureConnected, selectionState.connected, foregroundRefreshToken) {
+    val uiLifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
+    val uiStarted = uiLifecycleState.isAtLeast(Lifecycle.State.STARTED)
+    LaunchedEffect(codingConnectionManager, secureConnected, selectionState.connected, foregroundRefreshToken, uiStarted) {
         val manager = codingConnectionManager ?: return@LaunchedEffect
         val hostId = currentDevice?.hostId ?: return@LaunchedEffect
         val generation = selectionState.generation
-        if (!secureConnected || !selectionState.connected || selectionState.switching) return@LaunchedEffect
+        if (!uiStarted || !secureConnected || !selectionState.connected || selectionState.switching) return@LaunchedEffect
         // A reconnect reconciles cached interaction queues with the target's current pending requests,
         // keeping a still-pending request and any answers already typed into it.
         remoteApprovalController?.start()
@@ -487,6 +508,56 @@ internal fun MyCodexApp(
                 }
             }
         }
+    }
+
+    LaunchedEffect(notificationDestination, currentDevice?.hostId, secureConnected, selectionState.switching) {
+        val destination = notificationDestination ?: return@LaunchedEffect
+        if (destination.test) {
+            activeScreen = AppScreen.LocalSettings.name
+            onNotificationDestinationConsumed()
+            return@LaunchedEffect
+        }
+        if (selectionState.switching) return@LaunchedEffect
+        if (destination.hostId != currentDevice?.hostId) {
+            notificationOpenError = "这条通知属于其他电脑或已解除配对的设备，请先选择对应设备。"
+            onNotificationDestinationConsumed()
+            return@LaunchedEffect
+        }
+        if (!secureConnected) return@LaunchedEffect
+        val sessionId = destination.sessionId ?: return@LaunchedEffect
+        val generation = selectionState.generation
+        val modes = CodingRemoteMode.entries.filter { destination.mode == null || it.name == destination.mode }
+        var opened = false
+        for (mode in modes) {
+            val repository = if (mode == CodingRemoteMode.Coding) codingRepository else officeRepository
+            val result = repository.loadSessionSettings(sessionId)
+            if (!application.deviceSelection.isCurrent(destination.hostId, generation)) return@LaunchedEffect
+            if (result.state != CodingSessionSettingsState.Loaded) continue
+            if (mode == CodingRemoteMode.Coding) {
+                if (codingSessionId != sessionId) codingSessionTitle = "通知对应的会话"
+                codingSessionId = sessionId
+                codingWorkspaceId = result.settings?.workspaceId
+                selectedRoute = MainTabDestination.Coding.route
+                activeScreen = AppScreen.CodingChat.name
+            } else {
+                if (officeSessionId != sessionId) officeSessionTitle = "通知对应的会话"
+                officeSessionId = sessionId
+                officeWorkspaceId = result.settings?.workspaceId
+                selectedRoute = MainTabDestination.Office.route
+                activeScreen = AppScreen.OfficeChat.name
+            }
+            foregroundRefreshToken += 1
+            opened = true
+            break
+        }
+        if (!opened) notificationOpenError = "暂时无法打开通知对应的会话。请检查电脑连接，或确认会话是否已删除。"
+        onNotificationDestinationConsumed()
+    }
+
+    notificationOpenError?.let { message ->
+        AlertDialog(onDismissRequest = { notificationOpenError = null },
+            title = { Text("打开通知") }, text = { Text(message) },
+            confirmButton = { TextButton(onClick = { notificationOpenError = null }) { Text("确定") } })
     }
 
     LaunchedEffect(activeScreen, currentDevice?.id, windowsSettingsController) {
@@ -1994,7 +2065,7 @@ private fun ProfilePage(
                         body = if (currentDevice == null) {
                             "请先选择 Windows 设备"
                         } else {
-                            "查看当前 Windows 端 ChatGPT 账号的额度"
+                            "查看当前电脑的账号或三方提供商额度"
                         },
                         testTag = "profile_user_center_row",
                         restoreFocus = restoreFocusTarget == AppFocusTarget.ProfileUserCenter,

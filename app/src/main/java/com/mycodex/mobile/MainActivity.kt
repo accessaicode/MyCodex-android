@@ -27,6 +27,8 @@ import com.mycodex.mobile.ui.theme.ThemeMode
 import com.mycodex.mobile.ui.theme.ThemePreferenceStore
 import com.mycodex.mobile.ui.theme.selectThemeMode
 import com.mycodex.mobile.relay.RemoteTaskForegroundService
+import com.mycodex.mobile.notifications.BackgroundNotifications
+import com.mycodex.mobile.notifications.NotificationDestination
 
 internal data class ThemeFocusRequest(
     val targetTag: String,
@@ -51,6 +53,7 @@ internal fun decideThemeApplication(
 }
 
 class MainActivity : ComponentActivity() {
+    private var pendingNotification by mutableStateOf<NotificationDestination?>(null)
     private val activityId = SystemClock.elapsedRealtimeNanos()
     internal var pendingFocusRequest: ThemeFocusRequest? = null
     internal var lastConsumedThemeFocusGeneration: Long? = null
@@ -86,6 +89,7 @@ class MainActivity : ComponentActivity() {
         )
         super.onCreate(savedInstanceState)
         if (!isCurrentNotification(intent)) setIntent(Intent(this, MainActivity::class.java))
+        pendingNotification = BackgroundNotifications.destination(intent)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             ContextCompat.registerReceiver(
                 this,
@@ -111,6 +115,8 @@ class MainActivity : ComponentActivity() {
                     color = MaterialTheme.colorScheme.background,
                 ) {
                     MyCodexApp(
+                        notificationDestination = pendingNotification,
+                        onNotificationDestinationConsumed = { pendingNotification = null },
                         themeMode = themeMode,
                         themeFocusRequest = focusRequest,
                         onThemeFocusRestored = {
@@ -161,9 +167,22 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        (application as MyCodexApplication).notificationForeground = true
+    }
+
+    override fun onStop() {
+        (application as MyCodexApplication).notificationForeground = false
+        super.onStop()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (isCurrentNotification(intent)) setIntent(intent)
+        if (isCurrentNotification(intent)) {
+            setIntent(intent)
+            pendingNotification = BackgroundNotifications.destination(intent)
+        }
     }
 
     private fun isCurrentNotification(intent: Intent?): Boolean {

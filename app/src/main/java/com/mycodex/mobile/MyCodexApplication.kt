@@ -13,6 +13,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import com.mycodex.mobile.diagnostics.MobileDiagnostics
 import com.mycodex.mobile.notifications.NotificationSoundCoordinator
+import com.mycodex.mobile.notifications.BackgroundNotifications
 import com.mycodex.mobile.relay.RelayAuthenticationClient
 import com.mycodex.mobile.relay.RelayDeviceConnectionManager
 import com.mycodex.mobile.updates.AndroidUpdateController
@@ -23,7 +24,14 @@ import kotlinx.coroutines.SupervisorJob
 class MyCodexApplication : Application() {
     private val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     val deviceIdentityStore by lazy { LocalDeviceIdentityStore(applicationContext) }
-    internal val notificationSounds by lazy { NotificationSoundCoordinator(applicationContext) }
+    @Volatile internal var notificationForeground = false
+    internal val backgroundNotifications by lazy { BackgroundNotifications(applicationContext) }
+    internal val composerPreferences by lazy { com.mycodex.mobile.coding.ComposerPreferences(applicationContext) }
+    internal val notificationSounds by lazy {
+        NotificationSoundCoordinator(applicationContext) {
+            backgroundNotifications.settings.value.enabled && !notificationForeground
+        }
+    }
     internal val androidUpdates by lazy {
         AndroidUpdateController(
             context = applicationContext,
@@ -52,6 +60,7 @@ class MyCodexApplication : Application() {
             },
             revokeMonitoring = {
                 notificationSounds.bind(null)
+                backgroundNotifications.cancelEvents()
                 RemoteTaskForegroundService.revoke(this)
             },
             commit = { device ->

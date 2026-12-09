@@ -55,6 +55,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.mycodex.mobile.AppFocusTarget
 import com.mycodex.mobile.AppSettingsGroup
 import com.mycodex.mobile.AppSettingsGroupDivider
@@ -462,6 +465,7 @@ fun CodingSessionListPage(
     var operationStatusText by remember(workspaceId) { mutableStateOf<String?>(null) }
     var operationInProgress by remember(workspaceId) { mutableStateOf(false) }
     var sessionPendingAction by remember(workspaceId) { mutableStateOf<CodingSession?>(null) }
+    var sessionInsights by remember(workspaceId) { mutableStateOf<Pair<CodingSession, Boolean>?>(null) }
     var sessionPendingDelete by remember(workspaceId) { mutableStateOf<CodingSession?>(null) }
     var sessionPendingRename by remember(workspaceId) { mutableStateOf<CodingSession?>(null) }
     var sessionPendingSubAgents by remember(workspaceId) { mutableStateOf<CodingSession?>(null) }
@@ -703,7 +707,7 @@ fun CodingSessionListPage(
         }
 
         items(result.items, key = { it.id }) { session ->
-            val dialogsOpen = sessionPendingAction != null ||
+            val dialogsOpen = sessionInsights != null || sessionPendingAction != null ||
                 sessionPendingDelete != null ||
                 sessionPendingRename != null ||
                 sessionPendingSubAgents != null ||
@@ -722,6 +726,14 @@ fun CodingSessionListPage(
                 },
                 onClick = { onOpenSession(session) },
                 onLongClick = { sessionPendingAction = session },
+                onStatistics = {
+                    interruptedFocusTarget = AppFocusTarget.codingSession(session.id)
+                    sessionInsights = session to false
+                },
+                onGoal = {
+                    interruptedFocusTarget = AppFocusTarget.codingSession(session.id)
+                    sessionInsights = session to true
+                },
                 enabled = !operationInProgress,
                 actionsEnabled = !operationInProgress,
                 onRename = {
@@ -764,6 +776,19 @@ fun CodingSessionListPage(
         }
     }
 
+    sessionInsights?.let { (session, goals) ->
+        SessionInsightsDialog(session, goals, repository.insights,
+            onClose = {
+                sessionInsights = null
+                interruptedFocusTarget = AppFocusTarget.codingSession(session.id)
+                focusRestoreGeneration += 1
+            },
+            onStarted = {
+                sessionInsights = null
+                onOpenSession(session)
+            })
+    }
+
     sessionPendingAction?.let { session ->
         AlertDialog(
             onDismissRequest = {
@@ -773,6 +798,16 @@ fun CodingSessionListPage(
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    TextButton(onClick = {
+                        sessionPendingAction = null
+                        interruptedFocusTarget = AppFocusTarget.codingSession(session.id)
+                        sessionInsights = session to false
+                    }, enabled = !operationInProgress, modifier = Modifier.fillMaxWidth()) { Text("统计") }
+                    TextButton(onClick = {
+                        sessionPendingAction = null
+                        interruptedFocusTarget = AppFocusTarget.codingSession(session.id)
+                        sessionInsights = session to true
+                    }, enabled = !operationInProgress, modifier = Modifier.fillMaxWidth()) { Text("目标") }
                     TextButton(
                         onClick = {
                             sessionPendingAction = null
@@ -1136,6 +1171,8 @@ fun CodingMessageListPage(
     val controller = remember(sessionId, repository) {
         CodingConversationController(sessionId, repository, scope)
     }
+    val enterSends by (context.applicationContext as com.mycodex.mobile.MyCodexApplication)
+        .composerPreferences.enterSends.collectAsState()
     val state by controller.state.collectAsState()
     var completeMessage by remember(sessionId) { mutableStateOf<CodingMessage?>(null) }
     completeMessage?.let { message ->
@@ -1156,9 +1193,17 @@ fun CodingMessageListPage(
         stopping = state.stopping,
     )
 
-    DisposableEffect(controller) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(controller, lifecycleOwner) {
+        controller.setForeground(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
         controller.start()
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_START) controller.setForeground(true)
+            if (event == Lifecycle.Event.ON_STOP) controller.setForeground(false)
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
             controller.stop()
         }
     }
@@ -1404,6 +1449,7 @@ fun CodingMessageListPage(
         }
         CodingComposer(
             state = composerState,
+            enterSends = enterSends,
             attachments = draft.attachments,
             onTextChange = {
                 draft.text = it
@@ -2107,6 +2153,8 @@ private fun CodingSessionRow(
     onFocusRestored: () -> Unit,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
+    onStatistics: () -> Unit,
+    onGoal: () -> Unit,
     enabled: Boolean,
     actionsEnabled: Boolean,
     onRename: () -> Unit,
@@ -2128,6 +2176,8 @@ private fun CodingSessionRow(
         enabled = enabled,
         accessibilityActions = if (actionsEnabled) {
             buildList {
+                add(NativeAccessibleAction(R.id.accessibility_action_session_statistics, "统计") { onStatistics(); true })
+                add(NativeAccessibleAction(R.id.accessibility_action_session_goal, "目标") { onGoal(); true })
                 add(
                     NativeAccessibleAction(
                         id = R.id.accessibility_action_rename_session,

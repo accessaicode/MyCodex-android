@@ -188,6 +188,8 @@ class AccessibleNativeControlsThemeTest {
                 KeyEvent(0L, 0L, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER, 0, KeyEvent.META_SHIFT_ON),
             )
             assertEquals(2, imeSends)
+            assertEquals("dr\naft", initialInput.text.toString())
+            assertEquals(1, textChanges)
         }
 
         composeRule.runOnIdle { enabled = false }
@@ -228,7 +230,7 @@ class AccessibleNativeControlsThemeTest {
             assertEquals(0, longClicks)
             assertEquals(1, customActions)
             assertEquals(2, imeSends)
-            assertEquals(0, textChanges)
+            assertEquals(1, textChanges)
             assertEquals(3, focusRestores)
         }
     }

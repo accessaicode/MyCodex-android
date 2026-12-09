@@ -15,6 +15,7 @@ import android.view.KeyEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -36,11 +37,15 @@ internal data class NativeAccessibleAction(
 )
 
 private class SendActionEditText(context: Context) : EditText(context) {
+    var enterSends: Boolean = true
+
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
         val connection = super.onCreateInputConnection(outAttrs)
         outAttrs.imeOptions =
             (outAttrs.imeOptions and EditorInfo.IME_MASK_ACTION.inv() and
-                EditorInfo.IME_FLAG_NO_ENTER_ACTION.inv()) or EditorInfo.IME_ACTION_SEND
+                EditorInfo.IME_FLAG_NO_ENTER_ACTION.inv()) or
+                if (enterSends) EditorInfo.IME_ACTION_SEND
+                else (EditorInfo.IME_ACTION_NONE or EditorInfo.IME_FLAG_NO_ENTER_ACTION)
         return connection
     }
 }
@@ -200,7 +205,7 @@ internal fun NativeAccessibleActionRow(
             ) {
                 row.setTag(R.id.tag_native_focus_generation, queuedGeneration)
                 row.post {
-                    row.requestFocus()
+                    row.requestFocusFromTouch()
                     row.performAccessibilityAction(
                         AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS,
                         null,
@@ -228,6 +233,7 @@ internal fun NativeAccessibleTextInput(
     minLines: Int = 1,
     maxLines: Int = 5,
     restoreFocusGeneration: Long? = null,
+    enterSends: Boolean = true,
 ) {
     val textColor = MaterialTheme.colorScheme.onSurface.toArgb()
     val hintColor = MaterialTheme.colorScheme.onSurfaceVariant.toArgb()
@@ -253,7 +259,8 @@ internal fun NativeAccessibleTextInput(
                 inputType = InputType.TYPE_CLASS_TEXT or
                     InputType.TYPE_TEXT_FLAG_MULTI_LINE or
                     InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-                imeOptions = EditorInfo.IME_ACTION_SEND
+                this.enterSends = enterSends
+                imeOptions = if (enterSends) EditorInfo.IME_ACTION_SEND else EditorInfo.IME_ACTION_NONE
                 setHorizontallyScrolling(false)
                 textSize = 16f
                 includeFontPadding = false
@@ -277,6 +284,13 @@ internal fun NativeAccessibleTextInput(
             input.hint = hint
             input.minLines = minLines
             input.maxLines = maxLines
+            if (input.enterSends != enterSends) {
+                input.enterSends = enterSends
+                input.imeOptions = if (enterSends) EditorInfo.IME_ACTION_SEND else EditorInfo.IME_ACTION_NONE
+                if (input.hasFocus()) {
+                    input.context.getSystemService(InputMethodManager::class.java).restartInput(input)
+                }
+            }
             input.setTextColor(if (enabled) textColor else disabledTextColor)
             input.setHintTextColor(hintColor)
             input.backgroundTintList = ColorStateList(
@@ -290,10 +304,10 @@ internal fun NativeAccessibleTextInput(
             input.setOnFocusChangeListener { _, hasFocus -> onFocusChanged(hasFocus) }
             input.setOnEditorActionListener { _, actionId, event ->
                 val softKeyboardSend = actionId == EditorInfo.IME_ACTION_SEND && event == null
-                val enterPressed = event?.keyCode == KeyEvent.KEYCODE_ENTER &&
-                    !event.isShiftPressed
-                if (enabled && (softKeyboardSend || enterPressed)) {
-                    if (event == null || event.action == KeyEvent.ACTION_DOWN) {
+                val enterPressed = (event?.keyCode == KeyEvent.KEYCODE_ENTER ||
+                    event?.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) && !event.isShiftPressed
+                if (enabled && enterSends && (softKeyboardSend || enterPressed)) {
+                    if (event == null || (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0)) {
                         onImeSend()
                     }
                     true

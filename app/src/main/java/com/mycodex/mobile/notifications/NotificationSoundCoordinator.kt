@@ -13,7 +13,7 @@ import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
 
-internal class NotificationSoundCoordinator(context: Context) {
+internal class NotificationSoundCoordinator(context: Context, private val suppressPlayback: () -> Boolean = { false }) {
     private val preferences = NotificationSoundPreferenceStore(context)
     private val player: NotificationSoundPlayer = AndroidNotificationSoundPlayer(context.applicationContext)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -40,7 +40,7 @@ internal class NotificationSoundCoordinator(context: Context) {
                 synchronized(this@NotificationSoundCoordinator) {
                     if (boundSource !== source) return@collect
                     val cue = NotificationSoundEventPolicy.cueFor(event, settings) ?: return@collect
-                    if (deduplicator.shouldPlay(event)) {
+                    if (deduplicator.shouldPlay(event) && !suppressPlayback()) {
                         player.play(cue)
                     }
                 }

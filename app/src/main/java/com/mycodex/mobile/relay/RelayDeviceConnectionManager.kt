@@ -7,6 +7,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.CompletableDeferred
@@ -397,9 +399,18 @@ internal class RelayGenerationState {
 internal class RemoteCommandSingleFlight<T> {
     private val operations = ConcurrentHashMap<String, CompletableDeferred<T>>()
     suspend fun run(key: String, operation: suspend () -> T): T {
-        val own = CompletableDeferred<T>()
-        val shared = operations.putIfAbsent(key, own)
-        if (shared != null) return shared.await()
-        try { return operation().also(own::complete) } catch (error: Throwable) { own.completeExceptionally(error); throw error } finally { operations.remove(key, own) }
+        while (true) {
+            val own = CompletableDeferred<T>()
+            val shared = operations.putIfAbsent(key, own)
+            if (shared != null) {
+                try { return shared.await() } catch (_: CancellationException) {
+                    // A departing page must not cancel another page that still needs the same messages.
+                    currentCoroutineContext().ensureActive()
+                    operations.remove(key, shared)
+                    continue
+                }
+            }
+            try { return operation().also(own::complete) } catch (error: Throwable) { own.completeExceptionally(error); throw error } finally { operations.remove(key, own) }
+        }
     }
 }

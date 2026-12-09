@@ -84,6 +84,7 @@ data class UserCenterSnapshot(
     val resetCredits: List<UserCenterResetCredit>,
     val buckets: List<UserCenterBucket>,
     val tokenUsage: UserCenterTokenUsage?,
+    val providerUsage: ProviderUsageSnapshot? = null,
 )
 
 data class UserCenterLoadResult(
@@ -97,7 +98,12 @@ class UserCenterRepository(
     suspend fun load(): UserCenterLoadResult {
         val commandGateway = gateway ?: return UserCenterLoadResult(errorCode = "no_device")
         val event = commandGateway.sendCommand(
-            RemoteCommandPayload(commandType = "host.account.get"),
+            RemoteCommandPayload(
+                commandType = "host.account.get",
+                payload = JSONObject().put("includeProviderUsage", true),
+                timeoutMillis = 60_000L,
+                keepConnectionOnTimeout = true,
+            ),
         ) ?: return UserCenterLoadResult(errorCode = "account_not_loaded")
         event.errorCode?.let { return UserCenterLoadResult(errorCode = it) }
         if (event.eventType != "host.account.result") {
@@ -141,12 +147,12 @@ fun UserCenterPage(
                 text = when {
                     loading -> "正在刷新..."
                     result.errorCode != null -> describeUserCenterError(result.errorCode)
-                    else -> "刷新完成"
+                    else -> result.snapshot?.statusText() ?: "刷新完成"
                 },
                 modifier = Modifier
                     .semantics { liveRegion = LiveRegionMode.Polite }
                     .testTag("user_center_status"),
-                color = if (result.errorCode == null) {
+                color = if (loading || (result.errorCode == null && result.snapshot?.statusText() == "刷新完成")) {
                     MaterialTheme.colorScheme.onSurfaceVariant
                 } else {
                     MaterialTheme.colorScheme.error
@@ -183,6 +189,7 @@ internal fun UserCenterSnapshot.detailLines(
     now: Instant = Instant.now(),
     zoneId: ZoneId = ZoneId.systemDefault(),
 ): List<String> {
+    if (!available) return providerUsage?.detailLines(zoneId) ?: listOf(statusText())
     val lines = mutableListOf(
         "邮箱：${email?.takeIf(String::isNotBlank) ?: "(未提供)"}",
         "方案：${planType?.takeIf(String::isNotBlank) ?: "(未知)"}",
@@ -212,11 +219,12 @@ internal fun UserCenterSnapshot.detailLines(
             }
         tokenUsage?.appendDetailLines(lines)
         lines += resetCreditsAvailableCount?.let { "重置额度（剩余${it}次）" } ?: "重置额度（不可用）"
-    } else {
-        lines += "当前认证为 API 配置。用户中心仅适用于 ChatGPT 账号。"
     }
     return lines
 }
+
+internal fun UserCenterSnapshot.statusText(): String = if (available) "刷新完成"
+    else providerUsage?.statusText() ?: "Windows 端尚未支持三方额度，请先更新 Windows 版 MyCodex。"
 
 private fun UserCenterTokenUsage.appendDetailLines(lines: MutableList<String>) {
     lifetimeTokens?.let { lines += "累计 token：${formatTokenCount(it)}" }
@@ -352,6 +360,7 @@ private fun JSONObject.toUserCenterSnapshot(): UserCenterSnapshot {
             )
         },
         tokenUsage = nullableObject("tokenUsage")?.toTokenUsage(),
+        providerUsage = nullableObject("providerUsage")?.toProviderUsage(),
     )
 }
 

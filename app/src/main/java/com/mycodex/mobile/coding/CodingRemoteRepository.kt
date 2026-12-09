@@ -59,6 +59,7 @@ class CodingRemoteRepository(
     override val remoteEvents: Flow<RemoteEventPayload> = eventSource?.remoteEvents ?: emptyFlow()
     private var capabilityState = RemoteHostCapabilityState.Unknown
     private var capabilityRetryAtMillis = 0L
+    internal val insights = SessionInsightsRepository(gateway, mode)
 
     suspend fun loadWorkspaces(): CodingListResult<CodingWorkspace> {
         val event = gateway?.sendCommand(

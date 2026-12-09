@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material3.AssistChip
-import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -37,6 +36,7 @@ import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.unit.dp
 import com.mycodex.mobile.NativeAccessibleTextInput
+import com.mycodex.mobile.NativeAccessibleButton
 
 @Composable
 fun CodingComposer(
@@ -48,6 +48,7 @@ fun CodingComposer(
     onRemoveAttachment: (CodingInputAttachment) -> Unit,
     modifier: Modifier = Modifier,
     attachments: List<CodingInputAttachment> = emptyList(),
+    enterSends: Boolean = true,
 ) {
     val density = LocalDensity.current
     val fontScale = LocalConfiguration.current.fontScale
@@ -93,6 +94,7 @@ fun CodingComposer(
                     hint = "输入消息",
                     minLines = 1,
                     maxLines = 5,
+                    enterSends = enterSends,
                     restoreFocus = restoreInputAccessibilityFocus,
                     onFocusRestored = { restoreInputAccessibilityFocus = false },
                     onImeSend = {
@@ -118,19 +120,19 @@ fun CodingComposer(
                 ) {
                     Text("附件")
                 }
-                Button(
+                NativeAccessibleButton(
+                    text = if (state.sending) "发送中" else "发送",
+                    testTag = "coding_composer_send",
+                    restoreFocus = false,
+                    onFocusRestored = {},
                     onClick = {
                         if (state.canSend) {
                             onSend(state.submittedText, attachments)
                         }
                     },
                     enabled = state.canSend,
-                    modifier = Modifier
-                        .heightIn(min = 56.dp)
-                        .testTag("coding_composer_send"),
-                ) {
-                    Text(if (state.sending) "发送中" else "发送")
-                }
+                    modifier = Modifier.heightIn(min = 56.dp),
+                )
                 if (state.generating || state.stopping) {
                     FilledTonalButton(
                         onClick = {

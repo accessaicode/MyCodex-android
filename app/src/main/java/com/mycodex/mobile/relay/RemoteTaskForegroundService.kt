@@ -28,10 +28,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 class RemoteTaskForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -41,6 +40,9 @@ class RemoteTaskForegroundService : Service() {
     private var connection: RelayDeviceConnectionManager? = null
     private var eventJob: Job? = null
     private var reconnectJob: Job? = null
+    private val app get() = application as MyCodexApplication
+    private var connectionStatus = "正在连接电脑"
+    private fun persistentMonitoring() = app.backgroundNotifications.settings.value.enabled
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -59,6 +61,13 @@ class RemoteTaskForegroundService : Service() {
         }
         hostId = requestedHost
         generation = requestedGeneration
+        if (intent?.action == ACTION_MONITOR) {
+            if (persistentMonitoring() || tracker.hasTasks) {
+                startAsForeground()
+                connectToCurrentDevice()
+            } else stopSelf()
+            return START_NOT_STICKY
+        }
         val sessionId = intent?.getStringExtra(EXTRA_SESSION_ID).orEmpty()
         val mode = intent?.getStringExtra(EXTRA_MODE)?.let { value ->
             CodingRemoteMode.entries.firstOrNull { it.name == value }
@@ -71,7 +80,7 @@ class RemoteTaskForegroundService : Service() {
         if (intent.action == ACTION_STOP) {
             MobileDiagnostics.info("RemoteTask", "monitoring_stopped mode=${mode.name}")
             tracker.remove(mode, sessionId)
-            if (!tracker.hasTasks) {
+            if (!tracker.hasTasks && !persistentMonitoring()) {
                 stopSelf()
             }
             return START_NOT_STICKY
@@ -88,6 +97,7 @@ class RemoteTaskForegroundService : Service() {
         eventJob?.cancel()
         reconnectJob?.cancel()
         serviceScope.cancel()
+        app.backgroundNotifications.status.value = if (persistentMonitoring()) "后台接收已停止，请打开应用恢复" else "后台接收已关闭"
         super.onDestroy()
     }
 
@@ -107,10 +117,36 @@ class RemoteTaskForegroundService : Service() {
             manager.remoteEvents.collect(::handleEvent)
         }
         reconnectJob = serviceScope.launch {
-            while (isActive && tracker.hasTasks && isCurrentSelection()) {
-                manager.connectForForegroundEvents()
-                delay(RECONNECT_INTERVAL_MILLIS)
-            }
+            monitorRemoteConnection(
+                connected = manager.connectionEstablished,
+                isNeeded = { (tracker.hasTasks || persistentMonitoring()) && isCurrentSelection() },
+                connect = manager::connectForForegroundEvents,
+                onConnected = {
+                    updateConnectionStatus("已连接，正在后台接收")
+                    if (persistentMonitoring()) {
+                        val pending = manager.refreshPendingInteractions()
+                        if (isCurrentSelection() && pending != null) app.backgroundNotifications.reconcilePending(requireNotNull(hostId), pending)
+                        app.backgroundNotifications.pendingGoals(requireNotNull(hostId)).forEach { (mode, session) ->
+                            recoverGoal(mode, session)
+                        }
+                    }
+                    tracker.pendingTasks().forEach { (mode, sessionId) ->
+                        refreshTask(RemoteEventPayload(null, null, mode.event("session.updated"), JSONObject().put("sessionId", sessionId)))
+                    }
+                },
+                onRetry = { error ->
+                    updateConnectionStatus("连接暂时中断，正在重试")
+                    if (error != null) MobileDiagnostics.warn("RemoteTask", "background_reconnect_failed", error)
+                },
+            )
+        }
+    }
+
+    private fun updateConnectionStatus(text: String) {
+        app.backgroundNotifications.status.value = text
+        if (connectionStatus != text) {
+            connectionStatus = text
+            startAsForeground()
         }
     }
 
@@ -118,10 +154,23 @@ class RemoteTaskForegroundService : Service() {
 
     private fun handleEvent(event: RemoteEventPayload) {
         if (!isCurrentSelection()) return
+        app.backgroundNotifications.handle(event, requireNotNull(hostId), app.notificationForeground)
+        if (persistentMonitoring() && event.payload.optString("status") == "running") {
+            val mode = CodingRemoteMode.entries.firstOrNull { event.eventType == it.event("session.updated") }
+            val session = event.payload.optString("sessionId")
+            val settings = app.backgroundNotifications.settings.value
+            if (mode != null && session.isNotBlank() &&
+                (settings.allSessions || session in app.backgroundNotifications.selectedSessions(requireNotNull(hostId)))) {
+                tracker.observeRunning(mode, session)
+            }
+        }
         val action = tracker.handle(event)
-        MobileDiagnostics.info("RemoteTask", "event type=${event.eventType} action=${action.name}")
+        if (action != RemoteTaskEventAction.Ignore && action != RemoteTaskEventAction.Refresh) {
+            MobileDiagnostics.info("RemoteTask", "event type=${event.eventType} action=${action.name}")
+        }
         if (action == RemoteTaskEventAction.Refresh) {
-            refreshTask(event)
+            // Persistent reception uses completion events and reconnect snapshots, not a history fetch per token.
+            if (!persistentMonitoring()) refreshTask(event)
             return
         }
         finishAction(action)
@@ -132,27 +181,54 @@ class RemoteTaskForegroundService : Service() {
         val sessionId = event.payload.optString("sessionId").takeIf { it.isNotBlank() } ?: return
         val manager = connection ?: return
         serviceScope.launch {
+            if (mode to sessionId in app.backgroundNotifications.pendingGoals(requireNotNull(hostId))) {
+                recoverGoal(mode, sessionId)
+                return@launch
+            }
             val result = CodingRemoteRepository(manager, mode = mode).loadMessages(sessionId)
             if (!isCurrentSelection() || connection !== manager || result.state != CodingLoadState.Loaded) {
                 return@launch
             }
             val latestAssistantMessageId = result.items.lastOrNull { it.role == CodingMessageRole.Assistant }?.id
-            val action = tracker.handleSnapshot(mode, sessionId, latestAssistantMessageId, result.generating)
+            val action = tracker.handleSnapshot(mode, sessionId, latestAssistantMessageId, result.generating, notifyOnEnd = persistentMonitoring())
+            if (action == RemoteTaskEventAction.Vibrate && result.generating == false) {
+                val last = result.items.lastOrNull { it.role == CodingMessageRole.Assistant }
+                app.backgroundNotifications.handle(
+                    RemoteEventPayload(null, null, mode.event("message.completed"), JSONObject()
+                        .put("sessionId", sessionId).put("turnId", last?.turnId ?: last?.id).put("recoveredState", true)),
+                    requireNotNull(hostId), app.notificationForeground,
+                )
+            }
             MobileDiagnostics.info("RemoteTask", "snapshot generating=${result.generating} action=${action.name}")
             finishAction(action)
         }
     }
 
+    private suspend fun recoverGoal(mode: CodingRemoteMode, sessionId: String) {
+        val manager = connection ?: return
+        val result = CodingRemoteRepository(manager, mode = mode).insights.load(sessionId, goal = true)
+        if (!isCurrentSelection() || connection !== manager) return
+        if (result.error == "session_not_found" || (result.data != null && result.data.goal == null)) {
+            app.backgroundNotifications.forgetGoal(requireNotNull(hostId), mode.name, sessionId)
+            tracker.remove(mode, sessionId)
+            return
+        }
+        val payload = result.data?.goalNotification ?: return
+        val event = RemoteEventPayload(null, payload.optString("goalEventId"), mode.event("goal.updated"), payload)
+        app.backgroundNotifications.handle(event, requireNotNull(hostId), app.notificationForeground)
+        finishAction(tracker.handle(event))
+    }
+
     private fun finishAction(action: RemoteTaskEventAction) {
         if (!isCurrentSelection()) return
         when (action) {
-            RemoteTaskEventAction.Vibrate -> vibrateForNewMessage()
+            RemoteTaskEventAction.Vibrate -> if (!persistentMonitoring() || app.notificationForeground) vibrateForNewMessage()
             RemoteTaskEventAction.Stop,
             RemoteTaskEventAction.Ignore,
             RemoteTaskEventAction.Refresh,
             -> Unit
         }
-        if (!tracker.hasTasks) {
+        if (!tracker.hasTasks && !persistentMonitoring()) {
             stopSelf()
         }
     }
@@ -177,9 +253,10 @@ class RemoteTaskForegroundService : Service() {
         )
         val notification = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("MyCodex 远程任务")
-            .setContentText("正在等待新消息")
+            .setContentTitle(if (persistentMonitoring()) "MyCodex 后台通知接收" else "MyCodex 远程任务")
+            .setContentText(connectionStatus)
             .setContentIntent(openApp)
+            .setOnlyAlertOnce(true)
             .setOngoing(true)
             .build()
 
@@ -213,13 +290,36 @@ class RemoteTaskForegroundService : Service() {
 
         private const val ACTION_START = "com.mycodex.mobile.remote.START"
         private const val ACTION_STOP = "com.mycodex.mobile.remote.STOP"
+        private const val ACTION_MONITOR = "com.mycodex.mobile.remote.MONITOR"
         private const val EXTRA_SESSION_ID = "session_id"
         private const val EXTRA_MODE = "mode"
         private const val EXTRA_ASSISTANT_MESSAGE_ID = "assistant_message_id"
         private const val CHANNEL_ID = "remote_task_connection"
         private const val NOTIFICATION_ID = 1001
         private const val VIBRATION_MILLIS = 250L
-        private const val RECONNECT_INTERVAL_MILLIS = 5_000L
+
+        fun updateMonitoring(context: Context) {
+            val app = context.applicationContext as MyCodexApplication
+            val state = app.deviceSelection.state.value
+            // Initial device verification revokes monitoring; starting before it finishes can crash Android.
+            if (state.currentHostId == null || state.switching || !state.connected) {
+                app.backgroundNotifications.status.value = "请先配对并连接电脑"
+                return
+            }
+            try {
+                val intent = Intent(context, RemoteTaskForegroundService::class.java)
+                    .setAction(ACTION_MONITOR).putExtra(EXTRA_HOST_ID, state.currentHostId)
+                    .putExtra(EXTRA_GENERATION, state.generation)
+                if (app.backgroundNotifications.settings.value.enabled) ContextCompat.startForegroundService(context, intent)
+                else context.startService(intent)
+            } catch (error: IllegalStateException) {
+                app.backgroundNotifications.status.value = "无法启动后台接收，请返回应用后重试"
+                MobileDiagnostics.warn("RemoteTask", "background_start_refused", error)
+            } catch (error: SecurityException) {
+                app.backgroundNotifications.status.value = "后台服务权限不足，请检查系统设置"
+                MobileDiagnostics.warn("RemoteTask", "background_permission_denied", error)
+            }
+        }
 
         fun start(
             context: Context,

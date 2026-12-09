@@ -15,6 +15,72 @@ import org.junit.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class CodingConversationControllerTest {
     @Test
+    fun backgroundEventsDoNotFetchHistoryAndForegroundCatchesUpOnce() = runTest {
+        val repository = FakeCodingConversationRepository(
+            initialMessages = emptyList(),
+            refreshedMessages = listOf(CodingMessage("done", CodingMessageRole.Assistant, "done", null)),
+        )
+        val controller = CodingConversationController("session_a", repository, this)
+        controller.start()
+        advanceUntilIdle()
+        controller.setForeground(false)
+        repeat(100) {
+            repository.emitCurrentSessionUpdated()
+            runCurrent()
+        }
+        controller.reload()
+        advanceUntilIdle()
+        assertEquals(1, repository.loadCount)
+        controller.setForeground(true)
+        advanceUntilIdle()
+        assertEquals(2, repository.loadCount)
+        assertEquals("done", controller.state.value.messages.single().id)
+        controller.stop()
+    }
+
+    @Test
+    fun backgroundingPreservesPendingSendAndDraftAcknowledgementWithoutFetchingHistory() = runTest {
+        val repository = FakeCodingConversationRepository(initialMessages = emptyList())
+        val gate = CompletableDeferred<Unit>()
+        repository.sendGate = gate
+        val controller = CodingConversationController("session_a", repository, this)
+        controller.start()
+        advanceUntilIdle()
+        var accepted = false
+        controller.send("hello") { accepted = true }
+        runCurrent()
+        controller.setForeground(false)
+        gate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(true, accepted)
+        assertEquals(false, controller.state.value.sending)
+        assertEquals(1, repository.sendCount)
+        assertEquals(1, repository.loadCount)
+        controller.setForeground(true)
+        advanceUntilIdle()
+        assertEquals(2, repository.loadCount)
+        controller.stop()
+    }
+
+    @Test
+    fun backgroundingCancelsDisplayReadAndAllowsFreshReadOnReturn() = runTest {
+        val repository = FakeCodingConversationRepository(initialMessages = emptyList())
+        repository.loadGate = CompletableDeferred()
+        val controller = CodingConversationController("session_a", repository, this)
+        controller.start()
+        runCurrent()
+        controller.setForeground(false)
+        runCurrent()
+        assertEquals(false, controller.state.value.loading)
+        repository.loadGate = null
+        controller.setForeground(true)
+        advanceUntilIdle()
+        assertEquals(CodingLoadState.Loaded, controller.state.value.loadState)
+        assertEquals(2, repository.loadCount)
+        controller.stop()
+    }
+
+    @Test
     fun start_loadsInitialMessages() = runTest {
         val repository = FakeCodingConversationRepository(
             initialMessages = listOf(CodingMessage("message_a", CodingMessageRole.Assistant, "ready", null)),
