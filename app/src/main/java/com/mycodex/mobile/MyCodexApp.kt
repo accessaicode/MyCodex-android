@@ -5,6 +5,13 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
+import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.rememberDrawerState
+import androidx.compose.ui.semantics.contentDescription
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
+import com.mycodex.mobile.cloud.CloudError
+import com.mycodex.mobile.cloud.CloudTarget
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,15 +29,17 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.text.InlineTextContent
+import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -49,24 +58,39 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.Placeholder
+import androidx.compose.ui.text.PlaceholderVerticalAlign
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
+import com.mycodex.mobile.devices.retryConnectionUntilDone
+import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.mycodex.mobile.cloud.CloudPeer
+import com.mycodex.mobile.cloud.reviewInvitations
+import com.mycodex.mobile.cloud.CloudNotice
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.mycodex.mobile.account.ModelProvidersPage
+import com.mycodex.mobile.account.ModelProvidersViewModel
 import com.mycodex.mobile.account.UserCenterPage
 import com.mycodex.mobile.account.UserCenterRepository
 import com.mycodex.mobile.coding.CodingDraftViewModel
@@ -96,33 +120,32 @@ import com.mycodex.mobile.coding.RemoteToolInputDialog
 import com.mycodex.mobile.coding.RemoteToolInputUiState
 import com.mycodex.mobile.coding.ThreadOperationErrorDialog
 import com.mycodex.mobile.coding.copyAllMessagesText
+import com.mycodex.mobile.coding.remoteWriteErrorText
 import com.mycodex.mobile.coding.threadOperationFailureText
-import com.mycodex.mobile.devices.AddDevicePage
-import com.mycodex.mobile.devices.DeviceBinding
-import com.mycodex.mobile.devices.DeviceDetailPage
-import com.mycodex.mobile.devices.DeviceManagementPage
+import com.mycodex.mobile.cloud.CloudDirectoryPage
+import com.mycodex.mobile.cloud.accountFormTitle
 import com.mycodex.mobile.devices.DevicePreferencesStore
-import com.mycodex.mobile.devices.DeviceRegistry
 import com.mycodex.mobile.devices.DeviceStoreSnapshot
-import com.mycodex.mobile.devices.deviceToAutoConnectAfterPairing
 import com.mycodex.mobile.devices.ManagedDevice
 import com.mycodex.mobile.diagnostics.MobileDiagnostics
-import com.mycodex.mobile.devices.PairingPageViewModel
 import com.mycodex.mobile.settings.WindowsCustomApprovalSettingsPage
+import com.mycodex.mobile.settings.defaultsUpdate
+import com.mycodex.mobile.settings.customApprovalUpdate
+import com.mycodex.mobile.settings.officialUpdate
 import com.mycodex.mobile.settings.WindowsDefaultsSettingsPage
 import com.mycodex.mobile.settings.WindowsOfficialSettingsPage
-import com.mycodex.mobile.settings.WindowsSettingsController
 import com.mycodex.mobile.settings.WindowsSettingsFocusTarget
 import com.mycodex.mobile.settings.WindowsSettingsRepository
 import com.mycodex.mobile.settings.WindowsSettingsRootPage
 import com.mycodex.mobile.settings.WindowsSettingsViewModel
 import com.mycodex.mobile.ui.theme.MyCodexTheme
 import com.mycodex.mobile.ui.theme.ThemeMode
-import com.mycodex.mobile.updates.AndroidUpdateUiState
 import com.mycodex.mobile.updates.UpdatePromptDialog
 import com.mycodex.mobile.updates.UpdateToastHost
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.collectLatest
 import androidx.compose.runtime.snapshotFlow
 import org.json.JSONObject
@@ -139,6 +162,32 @@ internal fun MyCodexApp(
 ) {
     val context = LocalContext.current
     val application = context.applicationContext as MyCodexApplication
+    val directory = application.cloudDirectory
+    val identity by directory.sessions.identity.collectAsState()
+    val account = identity?.accountId
+    val membershipNotice by directory.sessions.membershipNotice.collectAsState()
+    val signedIn = account != null
+    val storageUnavailable by directory.sessions.storageUnavailable.collectAsState()
+    if (storageUnavailable) {
+        var signInAgain by rememberSaveable { mutableStateOf(false) }
+        var purpose by rememberSaveable { mutableStateOf("login") }
+        val scope = rememberCoroutineScope()
+        Column(modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+            val back = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
+            MyCodexTopBar(if (signInAgain) accountFormTitle(purpose, false) else "读取 MyCodex 账号",
+                onBack = if (signInAgain) ({ back?.onBackPressed(); Unit }) else null)
+            if (signInAgain) {
+                com.mycodex.mobile.cloud.CloudAccountPage(directory, false, PaddingValues(0.dp),
+                    purpose, { purpose = it }, onContinue = {}, onLogout = {}, onBack = { signInAgain = false })
+            } else {
+                Text("暂时无法读取本机登录信息。解锁手机后可以重试，已保存的目标和草稿会保留。", Modifier.padding(16.dp))
+                TextButton(onClick = { scope.launch(Dispatchers.IO) { directory.sessions.reloadIdentity() } }) { Text("重新读取") }
+                TextButton(onClick = { signInAgain = true }) { Text("重新登录") }
+            }
+        }
+        return
+    }
+    val pendingNotice by application.cloudNotices.open.collectAsState()
     val notificationSounds = remember(application) { application.notificationSounds }
     val updateController = remember(application) { application.androidUpdates }
     val updateState by updateController.state.collectAsState()
@@ -151,9 +200,6 @@ internal fun MyCodexApp(
     val officeTransient: CodingDraftViewModel = viewModel(key = "coding_transient:office") {
         CodingDraftViewModel()
     }
-    val pairingTransient: PairingPageViewModel = viewModel(key = "pairing_transient") {
-        PairingPageViewModel(application.deviceIdentityStore)
-    }
     val navigation: AppNavigationViewModel = viewModel(key = "app_navigation")
     val clipboardManager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     val deviceStore = remember(context) { DevicePreferencesStore(context) }
@@ -161,7 +207,6 @@ internal fun MyCodexApp(
     var selectedRoute by navigation::selectedRoute
     var activeScreen by navigation::activeScreen
     var diagnosticsShareStatus by rememberSaveable { mutableStateOf<String?>(null) }
-    var detailDeviceId by navigation::detailDeviceId
     var codingWorkspaceId by navigation::codingWorkspaceId
     var codingWorkspaceTitle by navigation::codingWorkspaceTitle
     var codingSessionId by navigation::codingSessionId
@@ -192,13 +237,10 @@ internal fun MyCodexApp(
     var officePlanModeEnabled by rememberSaveable { mutableStateOf<Boolean?>(null) }
     var officePlanModeToggleInProgress by remember { mutableStateOf(false) }
     var mainRestoreFocusTarget by navigation::mainRestoreFocusTarget
-    var deviceRestoreFocusTarget by navigation::deviceRestoreFocusTarget
     var codingRestoreFocusTarget by navigation::codingRestoreFocusTarget
     var officeRestoreFocusTarget by navigation::officeRestoreFocusTarget
     var windowsSettingsRestoreFocusTarget by navigation::windowsSettingsRestoreFocusTarget
-    var settingsOriginDeviceId by rememberSaveable { mutableStateOf<String?>(null) }
-    var restoreDeviceSettingsFocus by rememberSaveable { mutableStateOf(false) }
-    val deviceManagementListState = rememberLazyListState()
+    val profileListState = key(account) { rememberLazyListState() }
     val codingWorkspaceListState = rememberLazyListState()
     val codingSessionListState = rememberLazyListState()
     val officeSessionListState = rememberLazyListState()
@@ -208,13 +250,19 @@ internal fun MyCodexApp(
         ?: MainTabDestination.Coding
     val selectionState by application.deviceSelection.state.collectAsState()
     val workspaceStateStore = remember { DeviceWorkspaceStateStore(context) }
-    val currentDevice = deviceSnapshot.currentDevice()
+    val currentDevice = remember(deviceSnapshot, account, identity?.deviceId) {
+        deviceSnapshot.currentDevice()?.takeIf { it.tenantId == account && directory.owns(it.binding) }
+    }
     val codingConnectionManager = remember(currentDevice, selectionState.generation, selectionState.switching) {
         application.relayConnection(currentDevice)
     }
     val secureConnected by codingConnectionManager?.connectionEstablished?.collectAsState()
         ?: remember { mutableStateOf(false) }
-    val deviceUiState = selectionState.copy(connected = selectionState.connected && secureConnected)
+    val wakingComputer by directory.waking.collectAsState()
+    val deviceUiState = selectionState.copy(
+        connected = selectionState.connected && secureConnected,
+        statusText = if (wakingComputer != null) "正在打开电脑上的 MyCodex，通常十几秒，刚在电脑上退出时会久一些…" else if (selectionState.switching) selectionState.statusText else membershipNotice ?: selectionState.statusText,
+    )
     val codingRepository = remember(codingConnectionManager) {
         CodingRemoteRepository(codingConnectionManager)
     }
@@ -224,16 +272,96 @@ internal fun MyCodexApp(
     val userCenterRepository = remember(codingConnectionManager) {
         UserCenterRepository(codingConnectionManager)
     }
-    val appScope = rememberCoroutineScope()
+    val modelProvidersViewModel: ModelProvidersViewModel = viewModel(key = "model_providers") { ModelProvidersViewModel() }
+    val modelProvidersController = remember(codingConnectionManager) { modelProvidersViewModel.controller(codingConnectionManager) }
+    var providersSupported by remember(codingConnectionManager) { mutableStateOf(false) }
+    // Asked again after each reconnect: the computer may have been updated. No answer keeps the last one and asks again.
+    LaunchedEffect(modelProvidersController, secureConnected) {
+        if (!secureConnected) return@LaunchedEffect
+        var answer = modelProvidersController.repository.supported()
+        while (answer == null) {
+            delay(30_000L)
+            answer = modelProvidersController.repository.supported()
+        }
+        providersSupported = answer
+    }
+    val appScope = key(account) { rememberCoroutineScope() }
+    val remoteScope = key(account, currentDevice?.hostId, selectionState.generation, activeScreen, selectedRoute, codingWorkspaceId, codingSessionId, officeWorkspaceId, officeSessionId) { rememberCoroutineScope() }
+    val canOperate = deviceUiState.connected && !selectionState.switching && currentDevice != null &&
+        selectionState.currentHostId == currentDevice.hostId &&
+        navigation.boundHostId == currentDevice.hostId && navigation.boundAccountId == account
+    LaunchedEffect(remoteScope) {
+        codingThreadOperationInProgress = false
+        officeOperationInProgress = false
+        codingPlanModeToggleInProgress = false
+        officePlanModeToggleInProgress = false
+        codingSessionCreateInProgress = false
+        officeSessionCreateInProgress = false
+        // A create cancelled with the previous scope has no result; keep only a failure that already finished.
+        if (codingSessionCreateStatusText == CreatingSessionStatus) codingSessionCreateStatusText = null
+        if (officeSessionCreateStatusText == CreatingSessionStatus) officeSessionCreateStatusText = null
+    }
+    val identifier = identity?.email
+    val recentStore = remember(account) { account?.let { RecentSessions(context.getSharedPreferences("recent_sessions", Context.MODE_PRIVATE), it) } }
+    var recent by remember(recentStore) { mutableStateOf(recentStore?.list().orEmpty()) }
+    val drawer = key(account) { rememberDrawerState(DrawerValue.Closed) }
+    val menuFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+    val targetFocus = remember { androidx.compose.ui.focus.FocusRequester() }
+    var restoreTargetFocus by remember { mutableStateOf(false) }
+    var showTargets by rememberSaveable(account) { mutableStateOf(false) }
+    var workError by rememberSaveable(account) { mutableStateOf("") }
+    var returnTargetUnavailable by rememberSaveable(account) { mutableStateOf(false) }
+    var noticeOrigin by rememberSaveable(account) { mutableStateOf<String?>(null) }
+    var noticeHost by rememberSaveable(account) { mutableStateOf<String?>(null) }
+    var returningFromNotice by remember(account) { mutableStateOf(false) }
+    var directoryOrigin by rememberSaveable(account) { mutableStateOf(AppScreen.Main.name) }
+    var directoryEntry by rememberSaveable(account) { mutableStateOf(DirectoryEntry.Other) }
+    // Switches started by the user (not the background reconnect); Back cancels only these.
+    var userSelections by remember { mutableStateOf(0) }
+    var recentOpening by remember(account) { mutableStateOf(false) }
+    // Title and text of one-time shell messages (local data not cleared, a draft not kept), shown one after another;
+    // messages with the same title are combined. Not account-scoped: they must outlive the account they are about.
+    var shellNotices by rememberSaveable { mutableStateOf(ArrayList<Pair<String, String>>()) }
+    val backDispatcher = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
+    val appView = androidx.compose.ui.platform.LocalView.current
+    var sessionSave by remember(activeScreen, currentDevice?.hostId) { mutableStateOf<(() -> Unit)?>(null) }
+    var selectedRequest by rememberSaveable(currentDevice?.hostId, selectionState.generation) { mutableStateOf<String?>(null) }
+    val chatSession = when (activeScreen) {
+        AppScreen.OfficeChat.name -> officeSessionId
+        AppScreen.CodingChat.name -> codingSessionId
+        else -> null
+    }
+    SideEffect {
+        application.cloudNotices.viewing = if (canOperate && currentDevice != null && chatSession != null) {
+            Triple(currentDevice.hostId, if (activeScreen == AppScreen.OfficeChat.name) "office" else "coding", chatSession)
+        } else null
+    }
+    var viewingFullMessage by remember(activeScreen, currentDevice?.hostId, chatSession) { mutableStateOf(false) }
+    var workspaceInitialized by remember(account) { mutableStateOf(false) }
+    var workspaceReadFailed by remember(account) { mutableStateOf(false) }
+    LaunchedEffect(currentDevice?.hostId, chatSession, activeScreen, codingSessionTitle, officeSessionTitle, account, workspaceInitialized) {
+        val device = currentDevice ?: return@LaunchedEffect
+        val session = chatSession ?: return@LaunchedEffect
+        if (!workspaceInitialized || device.tenantId != account || navigation.boundAccountId != account || navigation.boundHostId != device.hostId) return@LaunchedEffect
+        val office = activeScreen == AppScreen.OfficeChat.name
+        val entry = RecentSession(device.hostId, device.displayName, if (office) "office" else "coding",
+            if (office) officeWorkspaceId else codingWorkspaceId, if (office) officeWorkspaceTitle else codingWorkspaceTitle,
+            session, (if (office) officeSessionTitle else codingSessionTitle) ?: "会话")
+        recentStore?.let { recent = it.record(entry, rememberForTarget = noticeOrigin == null) }
+    }
 
     fun saveCurrentWorkspace(durable: Boolean = true) {
+        // A failed cold read has no writable live workspace. The untouched disk snapshot remains recoverable.
+        if (workspaceReadFailed) return
         check(codingTransient.workspaceRestored && officeTransient.workspaceRestored) { "workspace_state_unavailable" }
         val hostId = navigation.boundHostId ?: run {
             check(currentDevice == null) { "workspace_state_unavailable" }
             return
         }
-        val save: (String, JSONObject) -> Unit = if (durable) workspaceStateStore::save else workspaceStateStore::saveInBackground
-        save(hostId, JSONObject()
+        val owner = checkNotNull(navigation.boundAccountId) { "workspace_state_unavailable" }
+        val save: (String, String, JSONObject) -> Unit = if (durable) workspaceStateStore::save else workspaceStateStore::saveInBackground
+        navigation.rememberWorkPage()
+        save(owner, hostId, JSONObject()
             .put("coding", codingTransient.snapshot()).put("office", officeTransient.snapshot())
             .put("navigation", navigation.workspaceSnapshot())
             .put("codingWorkspaceIndex", codingWorkspaceListState.firstVisibleItemIndex)
@@ -244,18 +372,27 @@ internal fun MyCodexApp(
             .put("officeSessionOffset", officeSessionListState.firstVisibleItemScrollOffset))
     }
 
-    fun restoreWorkspace(hostId: String?, switching: Boolean) {
-        val saved = hostId?.let(workspaceStateStore::load)
+    fun restoreWorkspace(hostId: String?, saved: JSONObject?, keepPage: Boolean = false) {
+        workspaceReadFailed = false
         codingTransient.restore(saved?.optJSONObject("coding"))
         officeTransient.restore(saved?.optJSONObject("office"))
         codingTransient.workspaceRestored = true
         officeTransient.workspaceRestored = true
-        navigation.restoreWorkspace(saved?.optJSONObject("navigation"))
+        if (!keepPage) {
+            navigation.restoreWorkspace(saved?.optJSONObject("navigation"))
+            navigation.resumeWorkPage()
+        }
         navigation.boundHostId = hostId
+        navigation.boundAccountId = account
         codingWorkspaceListState.requestScrollToItem(saved?.optInt("codingWorkspaceIndex") ?: 0, saved?.optInt("codingWorkspaceOffset") ?: 0)
         codingSessionListState.requestScrollToItem(saved?.optInt("codingSessionIndex") ?: 0, saved?.optInt("codingSessionOffset") ?: 0)
         officeSessionListState.requestScrollToItem(saved?.optInt("officeSessionIndex") ?: 0, saved?.optInt("officeSessionOffset") ?: 0)
-        if (switching) activeScreen = AppScreen.Main.name
+        if (!keepPage) {
+            codingRestoreFocusTarget = null
+            officeRestoreFocusTarget = null
+            mainRestoreFocusTarget = null
+            windowsSettingsRestoreFocusTarget = null
+        }
         codingChatMessages = emptyList()
         officeChatMessages = emptyList()
         codingThreadOperationErrorText = null
@@ -273,57 +410,186 @@ internal fun MyCodexApp(
         officeOperationInProgress = false
         codingSessionCreateStatusText = null
         officeSessionCreateStatusText = null
+        codingChatMenuExpanded = false
+        officeChatMenuExpanded = false
     }
 
-    LaunchedEffect(Unit) {
-        try {
-            if (!codingTransient.workspaceRestored || !officeTransient.workspaceRestored) {
-                // A cold start keeps only this device's drafts; pages and list positions start from the default
-                // home. SavedStateHandle still brings the page back after the system, not the user, ends the process.
-                val hostId = currentDevice?.hostId
-                hostId?.let(workspaceStateStore::load)?.let { saved ->
-                    codingTransient.restore(saved.optJSONObject("coding"))
-                    officeTransient.restore(saved.optJSONObject("office"))
-                }
-                // SavedStateHandle data from an older version belongs only to its original selected host.
-                if (navigation.boundHostId != null && navigation.boundHostId != hostId) navigation.restoreWorkspace(null)
-                navigation.boundHostId = hostId
-                codingTransient.workspaceRestored = true
-                officeTransient.workspaceRestored = true
-            } else if (navigation.boundHostId != currentDevice?.hostId) restoreWorkspace(currentDevice?.hostId, true)
-        } catch (_: Exception) {
-            application.deviceSelection.reportError(currentDevice?.hostId, "无法读取此设备的草稿，原数据已保留。")
+    var initialDirectoryChecked by rememberSaveable(account, identity?.deviceId) { mutableStateOf(false) }
+    LaunchedEffect(account, identity?.deviceId) {
+        val owner = account
+        val host = currentDevice?.hostId
+        val changedAccount = navigation.boundAccountId != null && navigation.boundAccountId != owner
+        if (changedAccount) {
+            noticeOrigin = null
+            noticeHost = null
+            application.cancelDeviceSelection()
         }
+        val sameBinding = navigation.boundHostId == host && navigation.boundAccountId == owner
+        try {
+            if (!sameBinding && codingTransient.workspaceRestored && navigation.boundAccountId != null) {
+                try { saveCurrentWorkspace() } catch (_: Exception) { workError = "上次使用的账号草稿未能保存。" }
+            }
+            if (owner != null && deviceSnapshot.devices.any { it.tenantId != owner || !directory.owns(it.binding) }) {
+                if (currentDevice == null) application.deviceSelection.disconnect()
+                deviceSnapshot = DeviceStoreSnapshot(deviceSnapshot.devices.filter { directory.owns(it.binding) }, currentDevice?.id)
+                deviceStore.save(deviceSnapshot)
+            }
+            if (owner != null) {
+                DeviceWorkspaceStateStore.migrateOwnedLegacy(context, owner,
+                    deviceSnapshot.devices.filter { directory.owns(it.binding) }.map { it.hostId })
+            }
+            if (!sameBinding || !codingTransient.workspaceRestored || !officeTransient.workspaceRestored) {
+                val saved = if (host != null && owner != null) workspaceStateStore.load(owner, host) else null
+                restoreWorkspace(host, saved, keepPage = sameBinding && (host != null || initialDirectoryChecked))
+            }
+            if (!signedIn || (!initialDirectoryChecked && host == null)) activeScreen = AppScreen.AddDevice.name
+            initialDirectoryChecked = true
+        } catch (_: Exception) {
+            workError = "无法读取此设备的草稿，原数据已保留。"
+            restoreWorkspace(null, null)
+            workspaceReadFailed = true
+            activeScreen = AppScreen.AddDevice.name
+        }
+        workspaceInitialized = true
     }
+    if (!workspaceInitialized) return
+    SideEffect { navigation.rememberWorkPage() }
 
     LifecycleEventEffect(Lifecycle.Event.ON_STOP) {
         try { saveCurrentWorkspace() } catch (_: Exception) { codingThreadOperationErrorText = "草稿保存失败，切换前请重试。" }
     }
 
-    LaunchedEffect(currentDevice?.hostId) {
+    /** Writes the draft submission a send just started, under the same guards as the autosave below. */
+    fun saveSubmissionNow() {
+        if (application.deviceSelection.state.value.switching || userSelections != 0 ||
+            navigation.boundAccountId != account || navigation.boundHostId != currentDevice?.hostId) return
+        try { saveCurrentWorkspace(durable = false) } catch (_: Exception) { codingThreadOperationErrorText = "草稿保存失败，切换前请重试。" }
+    }
+
+    LaunchedEffect(account, currentDevice?.hostId) {
         snapshotFlow { codingTransient.snapshot().toString() + officeTransient.snapshot().toString() + navigation.workspaceSnapshot().toString() }
             .collectLatest {
                 delay(300)
-                if (!application.deviceSelection.state.value.switching && navigation.boundHostId == currentDevice?.hostId) {
+                // userSelections also covers the gap after a user switch lands and before the workspace is rebound,
+                // where an autosave would write the old target's live state over a record the switch just preserved.
+                if (!application.deviceSelection.state.value.switching && userSelections == 0 &&
+                    navigation.boundAccountId == account && navigation.boundHostId == currentDevice?.hostId) {
                     try { saveCurrentWorkspace(durable = false) } catch (_: Exception) { codingThreadOperationErrorText = "草稿保存失败，切换前请重试。" }
                 }
             }
     }
 
-    fun selectDevice(device: ManagedDevice) {
-        if (selectionState.switching) return
+    fun leaveNoticeContext(owner: String) {
+        noticeOrigin = null
+        noticeHost = null
+        workspaceStateStore.clearNoticeDrafts(owner)
+    }
+
+    /**
+     * Puts the pre-notice drafts (and page) back into the origin's record, per mode, wherever that discards nothing
+     * typed during the notice (see [mergeNoticeOrigin]), and writes the result.
+     */
+    fun preserveNoticeOrigin(owner: String, originHost: String): NoticeOriginMerge {
+        val route = noticeOrigin?.let(::JSONObject) ?: return NoticeOriginMerge(null, emptyList())
+        val drafts = workspaceStateStore.noticeDrafts(owner) ?: return NoticeOriginMerge(null, emptyList())
+        val merge = mergeNoticeOrigin(workspaceStateStore.load(owner, originHost), drafts, route)
+        merge.record?.let { workspaceStateStore.save(owner, originHost, it) }
+        return merge
+    }
+
+    suspend fun selectDevice(
+        device: ManagedDevice,
+        notice: CloudNotice? = null,
+        returningFromNotice: Boolean = false,
+        stillWanted: () -> Boolean = { true },
+    ): String? {
+        val origin = navigation.workspaceSnapshot().toString()
+        val wanted = { stillWanted() && origin == navigation.workspaceSnapshot().toString() &&
+            directory.sessions.accountId.value == device.tenantId && application.cloudNotices.open.value == notice }
+        if (!wanted()) return SelectionCancelledSilently
+        val selection = application.deviceSelection
+        // A background reconnect yields to the target the user chose; another user switch finishes first.
+        if (selection.state.value.switching && userSelections == 0) application.cancelDeviceSelection()
+        selection.state.first { !it.switching }
+        if (!wanted()) return SelectionCancelledSilently
+        val sameHost = navigation.boundHostId == device.hostId && navigation.boundAccountId == device.tenantId
+        var saved = try { workspaceStateStore.load(device.tenantId, device.hostId) } catch (_: Exception) {
+            val error = "无法读取此设备的草稿，原数据已保留。"
+            application.deviceSelection.reportError(device.hostId, error)
+            return error
+        }
+        val connected = sameHost && selection.isCurrent(device.hostId, selection.state.value.generation) &&
+            selection.state.value.connected && application.relayConnection(device)?.connectionEstablished?.value == true
+        val originHost = noticeHost
+        val noticeChange = noticeContextAfterTargetChange(
+            noticeOpen = noticeOrigin != null, partOfNoticeFlow = notice != null || returningFromNotice,
+            previousHost = navigation.boundHostId, nextHost = device.hostId, originHost = originHost,
+        ) { originHost != null && try { workspaceStateStore.hasSavedNoticeDrafts(device.tenantId, originHost) } catch (_: Exception) { false } }
+        var droppedModes = emptyList<String>()
+        if (!connected) {
+            userSelections += 1
+            directory.allowWake(device.hostId)
+            val switched = try {
+                application.selectDevice(device, wanted) {
+                    saveCurrentWorkspace()
+                    // After the save above, which may just have written the notice-era workspace into the origin's record.
+                    if (noticeChange == NoticeContextChange.PreserveOriginThenClear && originHost != null) {
+                        val merge = preserveNoticeOrigin(device.tenantId, originHost)
+                        droppedModes = merge.droppedModes
+                        if (merge.record != null && originHost == device.hostId) saved = merge.record
+                    }
+                }
+            } finally { userSelections -= 1 }
+            if (!switched) {
+                if (wanted()) directory.sessions.membershipNotice.value?.let { return it }
+                return selectionFailureText(wanted(), selection.state.value, device.hostId)
+            }
+        }
+        if (noticeChange != NoticeContextChange.Keep) leaveNoticeContext(device.tenantId)
+        if (droppedModes.isNotEmpty()) shellNotices = shellNotices.withNotice(DraftNotKeptTitle, draftNotKeptText(droppedModes))
+        deviceSnapshot = deviceStore.load()
+        directory.rememberConnected(device.tenantId, device.hostId)
+        if (!sameHost) restoreWorkspace(device.hostId, saved)
+        if (notice == null && (!sameHost || activeScreen == AppScreen.AddDevice.name)) {
+            val fallback = if (!sameHost && saved?.optJSONObject("navigation") == null)
+                recentStore?.lastForTarget(device.hostId) else null
+            if (fallback != null) navigation.openSession(fallback) else navigation.resumeWorkPage()
+        }
+        if (!connected) foregroundRefreshToken += 1
+        return null
+    }
+
+    suspend fun connectTarget(
+        target: CloudTarget,
+        notice: CloudNotice? = null,
+        returningFromNotice: Boolean = false,
+        stillWanted: () -> Boolean = { true },
+    ): String? {
+        val origin = navigation.workspaceSnapshot().toString()
+        val binding = directory.select(target) ?: return "当前目标已停止共享。"
+        return selectDevice(ManagedDevice(binding, System.currentTimeMillis(), null), notice, returningFromNotice) {
+            stillWanted() && origin == navigation.workspaceSnapshot().toString()
+        }
+    }
+
+    fun openRecent(entry: RecentSession) {
+        // A second tap while the first is still connecting would only fail against the first switch.
+        if (recentOpening) return
+        recentOpening = true
+        val from = navigation.workspaceSnapshot().toString()
+        val owner = account
         appScope.launch {
-            // Validate retained data before committing a new selection; malformed data stays intact.
-            try { workspaceStateStore.load(device.hostId) } catch (_: Exception) {
-                application.deviceSelection.reportError(device.hostId, "无法读取此设备的草稿，原数据已保留。")
-                return@launch
-            }
-            if (application.selectDevice(device, { saveCurrentWorkspace() })) {
-                deviceSnapshot = deviceStore.load()
-                restoreWorkspace(device.hostId, true)
-                deviceRestoreFocusTarget = AppFocusTarget.deviceRow(device.id)
-                foregroundRefreshToken += 1
-            }
+            try {
+                if (entry.target != currentDevice?.hostId || !canOperate) {
+                    val target = directory.targets().find { it.id == entry.target && it.grant == "approved" }
+                    if (from != navigation.workspaceSnapshot().toString() || directory.sessions.accountId.value != owner) return@launch
+                    if (target == null) { workError = "这个会话的目标已停止共享。"; return@launch }
+                    connectTarget(target)?.let { failure -> workError = failure; return@launch }
+                }
+                navigation.openSession(entry)
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { workError = describeCloudError(e) }
+            finally { recentOpening = false }
         }
     }
 
@@ -401,9 +667,65 @@ internal fun MyCodexApp(
     val remoteToolInputState by remoteToolInputController?.state?.collectAsState()
         ?: remember { mutableStateOf(RemoteToolInputUiState()) }
 
-    val updatePromptAllowed = remoteApprovalState.activeRequest == null &&
-        remotePlanExecutionState.activeRequest == null &&
-        remoteToolInputState.activeRequest == null &&
+    val approvals by remoteApprovalController?.requests?.collectAsState() ?: remember { mutableStateOf(emptyList()) }
+    val plans by remotePlanExecutionController?.requests?.collectAsState() ?: remember { mutableStateOf(emptyList()) }
+    val questions by remoteToolInputController?.requests?.collectAsState() ?: remember { mutableStateOf(emptyList()) }
+    var pendingConfirmed by remember(codingConnectionManager, canOperate) { mutableStateOf(false) }
+    var terminalEventRevision by remember(codingConnectionManager) { mutableStateOf(0) }
+    LaunchedEffect(codingConnectionManager, canOperate) {
+        if (canOperate) codingConnectionManager?.remoteEvents?.collect { event ->
+            if (event.eventType in setOf("coding.message.completed", "coding.message.failed", "office.message.completed", "office.message.failed")
+                && (remoteApprovalController?.knownRequestIds()?.isNotEmpty() == true ||
+                    remotePlanExecutionController?.knownRequestIds()?.isNotEmpty() == true ||
+                    remoteToolInputController?.knownRequestIds()?.isNotEmpty() == true)) {
+                pendingConfirmed = false
+                terminalEventRevision++
+            }
+        }
+    }
+    val pendingWork = if (!canOperate || !pendingConfirmed) emptyList() else approvals.map { PendingWork("approval/" + it.requestId, it.sessionId, it.title) } +
+        plans.map { PendingWork("plan/" + it.requestId, it.sessionId, it.title) } +
+        questions.map { PendingWork("input/" + it.requestId, it.sessionId, it.title) }
+    val pendingSessionIds = pendingWork.mapNotNullTo(mutableSetOf()) { it.session }
+    fun showRequest(item: PendingWork) {
+        val id = item.key.substringAfter('/')
+        val selected = when (item.key.substringBefore('/')) {
+            "approval" -> remoteApprovalController?.select(id)
+            "plan" -> remotePlanExecutionController?.select(id)
+            "input" -> remoteToolInputController?.select(id)
+            else -> false
+        }
+        if (selected == true) selectedRequest = item.key
+    }
+    val requestInChat = pendingWork.firstOrNull { chatSession != null && it.session == chatSession }
+    val currentRequest = pendingWork.firstOrNull { it.key == selectedRequest }
+    val activeRequestId = when (currentRequest?.key?.substringBefore('/')) {
+        "approval" -> remoteApprovalState.activeRequest?.requestId
+        "plan" -> remotePlanExecutionState.activeRequest?.requestId
+        "input" -> remoteToolInputState.activeRequest?.requestId
+        else -> null
+    }
+    // The selection survives recreation but the controllers come back with their first request active: select it
+    // again, or forget it, so a selected request is always the one on screen (and the only one holding the update prompt).
+    LaunchedEffect(currentRequest?.key, activeRequestId) {
+        val item = currentRequest ?: return@LaunchedEffect
+        if (activeRequestId == item.key.substringAfter('/')) return@LaunchedEffect
+        selectedRequest = null
+        showRequest(item)
+    }
+    var invitation by remember { mutableStateOf<CloudPeer?>(null) }
+    var dismissedRequests by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+    var invitedComputer by rememberSaveable { mutableStateOf("") }
+    var invitationError by remember(account, invitation?.request) { mutableStateOf("") }
+    var invitationDenied by remember(account, invitation?.request) { mutableStateOf(false) }
+    var acceptingRequest by remember { mutableStateOf<String?>(null) }
+    var accessNotice by rememberSaveable { mutableStateOf("") }
+    val visibleInvitation = invitation?.takeIf { invitationsSurfaceOn(activeScreen) }
+    val updatePromptAllowed = currentRequest == null && !showTargets && workError.isEmpty() &&
+        visibleInvitation == null &&
+        accessNotice.isEmpty() &&
+        shellNotices.isEmpty() &&
+        codingThreadOperationErrorText == null &&
         !codingSessionCreateDialogVisible &&
         !officeSessionCreateDialogVisible &&
         !codingFullForkDialogVisible &&
@@ -412,19 +734,58 @@ internal fun MyCodexApp(
         updateController.setPromptAllowed(updatePromptAllowed)
     }
 
-    LaunchedEffect(Unit) {
-        if (!selectionState.switching && !selectionState.connected && currentDevice != null && codingConnectionManager != null) {
-            appScope.launch { application.selectDevice(currentDevice, { saveCurrentWorkspace() }) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    if (canOperate && updatePromptAllowed && pendingNotice == null) NotificationPermissionPrompt()
+    LaunchedEffect(account, identity?.deviceId, lifecycleOwner) {
+        if (!signedIn) return@LaunchedEffect
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                try {
+                    directory.accountInfo()
+                    directory.sessions.membershipNotice.first { it != null }
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // A failed read says nothing about access. Retry it without blocking the directory.
+                }
+                delay(30_000)
+            }
+        }
+    }
+    // Let an in-flight switch finish its rollback before pausing automatic selection.
+    val pauseReconnect = membershipNotice != null && !selectionState.switching
+    LaunchedEffect(account, currentDevice?.id, pendingNotice, workspaceReadFailed, lifecycleOwner, pauseReconnect) {
+        if (pauseReconnect) return@LaunchedEffect
+        val target = currentDevice ?: return@LaunchedEffect
+        if (!signedIn || pendingNotice != null || workspaceReadFailed) return@LaunchedEffect
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            retryConnectionUntilDone {
+                // Let a switch the user started settle; if it leaves this target unconnected, retrying resumes.
+                application.deviceSelection.state.first { !it.switching }
+                if (directory.sessions.membershipNotice.value != null) return@retryConnectionUntilDone true
+                if (!shouldReconnectInBackground(application.deviceSelection.state.value, target.hostId,
+                        noticeOpen = application.cloudNotices.open.value != null,
+                        owned = application.cloudDirectory.owns(target.binding))) return@retryConnectionUntilDone true
+                survivingPreemption {
+                    application.selectDevice(target, stillWanted = { application.cloudNotices.open.value == null }) { saveCurrentWorkspace() }
+                }
+            }
         }
     }
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         foregroundResumeCount += 1
-        if (foregroundResumeCount > 1) {
+        // The composed copies can lag behind a notice that brought the user back.
+        val switching = application.deviceSelection.state.value.switching
+        val noticeOpen = application.cloudNotices.open.value != null
+        val reconnects = foregroundResumeCount > 1 && !noticeOpen && !switching
+        val keepsConnection = !reconnects && codingConnectionManager?.connectionEstablished?.value == true
+        if (resumeMayWake(application.leftScreen, switching, noticeOpen, keepsConnection)) currentDevice?.let { directory.allowWake(it.hostId) }
+        application.leftScreen = false
+        if (reconnects) {
             codingConnectionManager?.let { manager ->
                 appScope.launch {
-                    manager.reconnectForForegroundEvents()
-                    foregroundRefreshToken += 1
+                    if (manager.reconnectForForegroundEvents()) foregroundRefreshToken += 1
                 }
             }
         }
@@ -451,7 +812,7 @@ internal fun MyCodexApp(
         }
     }
 
-    LaunchedEffect(codingConnectionManager, secureConnected, selectionState.connected, foregroundRefreshToken) {
+    LaunchedEffect(codingConnectionManager, canOperate, foregroundRefreshToken, terminalEventRevision) {
         val manager = codingConnectionManager ?: return@LaunchedEffect
         val hostId = currentDevice?.hostId ?: return@LaunchedEffect
         val generation = selectionState.generation
@@ -465,19 +826,29 @@ internal fun MyCodexApp(
         val knownToolInputs = remoteToolInputController?.knownRequestIds().orEmpty()
         val knownPlanExecutions = remotePlanExecutionController?.knownRequestIds().orEmpty()
         val pending = manager.refreshPendingInteractions()
+        if (!application.deviceSelection.isCurrent(hostId, generation)) return@LaunchedEffect
+        pendingConfirmed = pending != null
         if (pending == null) {
             application.deviceSelection.reportError(hostId, "已连接，但待处理审批未能刷新，请重试连接。")
         } else {
+            // The connection is verified again, so an earlier refresh failure or rollback notice no longer applies.
+            application.deviceSelection.clearStatus(hostId)
             remoteApprovalController?.retainPending(knownApprovals, pending["approval.requested"].orEmpty())
             remoteToolInputController?.retainPending(knownToolInputs, pending["tool.input.requested"].orEmpty())
             remotePlanExecutionController?.retainPending(knownPlanExecutions, pending["plan.execution.requested"].orEmpty())
         }
+    }
+    LaunchedEffect(codingConnectionManager, canOperate, foregroundRefreshToken) {
+        val hostId = currentDevice?.hostId ?: return@LaunchedEffect
+        val generation = selectionState.generation
+        if (!canOperate) return@LaunchedEffect
         for ((repository, sessionId) in listOf(codingRepository to codingSessionId, officeRepository to officeSessionId)) {
             if (sessionId.isNullOrBlank()) continue
             val refreshed = repository.loadMessages(sessionId)
             if (!application.deviceSelection.isCurrent(hostId, generation)) return@LaunchedEffect
             if (refreshed.state == com.mycodex.mobile.coding.CodingLoadState.Loaded) {
-                if (repository.mode == CodingRemoteMode.Coding) codingChatMessages = refreshed.items else officeChatMessages = refreshed.items
+                if (repository.mode == CodingRemoteMode.Coding && codingSessionId == sessionId) codingChatMessages = refreshed.items
+                if (repository.mode == CodingRemoteMode.Office && officeSessionId == sessionId) officeChatMessages = refreshed.items
                 if (refreshed.generating == true) {
                     com.mycodex.mobile.relay.RemoteTaskForegroundService.start(
                         context, sessionId, repository.mode,
@@ -489,26 +860,145 @@ internal fun MyCodexApp(
         }
     }
 
-    LaunchedEffect(activeScreen, currentDevice?.id, windowsSettingsController) {
-        if (activeScreen == AppScreen.WindowsSettings.name) {
-            windowsSettingsController.loadIfNeeded()
-        } else if (
-            activeScreen != AppScreen.WindowsDefaultsSettings.name &&
-            activeScreen != AppScreen.WindowsCustomApprovalSettings.name &&
-            activeScreen != AppScreen.WindowsOfficialSettings.name
-        ) {
-            windowsSettingsViewModel.clearTransientState()
+    LaunchedEffect(activeScreen, currentDevice?.id, windowsSettingsController, canOperate) {
+        when (activeScreen) {
+            AppScreen.WindowsSettings.name, AppScreen.WindowsDefaultsSettings.name,
+            AppScreen.WindowsCustomApprovalSettings.name, AppScreen.WindowsOfficialSettings.name ->
+                if (canOperate) windowsSettingsController.loadIfNeeded()
+            else -> windowsSettingsViewModel.clearTransientState()
         }
     }
 
-    LaunchedEffect(activeScreen) {
-        if (activeScreen != AppScreen.AddDevice.name) {
-            pairingTransient.clearTransientState()
+    LaunchedEffect(codingConnectionManager, secureConnected, selectionState.connected, selectionState.switching, lifecycleOwner) {
+        val manager = codingConnectionManager ?: return@LaunchedEffect
+        if (!selectionState.connected || selectionState.switching) return@LaunchedEffect
+        if (secureConnected) {
+            foregroundRefreshToken += 1
+            application.cloudNotices.updateConnection(restart = true)
+            return@LaunchedEffect
+        }
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            retryConnectionUntilDone {
+                directory.sessions.membershipNotice.first { it == null }
+                manager.connectForForegroundEvents()
+            }
         }
     }
+    fun deferInvitation(peer: CloudPeer) {
+        if (peer.request !in dismissedRequests) dismissedRequests = ArrayList(dismissedRequests + peer.request)
+        if (acceptingRequest == peer.request) acceptingRequest = null
+        invitation = null
+    }
+    // Not keyed on the page: navigating must neither re-poll at once nor briefly drop an open invitation.
+    LaunchedEffect(account, identity?.deviceId, currentDevice, lifecycleOwner) {
+        invitation=null
+        if (!signedIn) return@LaunchedEffect
+        lifecycleOwner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                try {
+                    val directory = application.cloudDirectory
+                    val inDirectory = activeScreen == AppScreen.AddDevice.name
+                    if (!inDirectory || currentDevice != null) {
+                        val generation = application.deviceSelection.state.value.generation
+                        val peers = directory.peers()
+                        val review = peers.reviewInvitations(dismissedRequests, invitation?.request)
+                        dismissedRequests = review.dismissed
+                        // My Computers answers invitations inline; leaving it surfaces any still pending on the next poll.
+                        invitation = if (activeScreen == AppScreen.AddDevice.name) null else review.active
+                        if (currentDevice != null && currentDevice.tenantId == directory.accountId() &&
+                            directory.targets().none { it.id == currentDevice.hostId && it.grant == "approved" } &&
+                            application.deviceSelection.isCurrent(currentDevice.hostId, generation) && deviceSnapshot.currentDeviceId == currentDevice.id) {
+                            val computer = directory.computerFor(currentDevice.tenantId, currentDevice.hostId)
+                            val reason = when {
+                                computer == null -> "当前目标已停止共享或电脑配对已解除。"
+                                peers.any { it.id == computer && (it.state == "approved" || it.limitedAccess) } -> "电脑已停止共享当前目标。"
+                                else -> "这部手机与电脑的配对已解除。"
+                            }
+                            val owner = currentDevice.tenantId
+                            val originHost = noticeHost
+                            val noticeChange = noticeContextAfterTargetChange(
+                                noticeOpen = noticeOrigin != null, partOfNoticeFlow = false,
+                                previousHost = currentDevice.hostId, nextHost = null, originHost = originHost,
+                            ) { originHost != null && try { workspaceStateStore.hasSavedNoticeDrafts(owner, originHost) } catch (_: Exception) { false } }
+                            val saved = try { saveCurrentWorkspace(); true } catch (_: Exception) { false }
+                            // If the origin's drafts cannot be written, the notice context stays so the next switch retries.
+                            val originMerge = if (noticeChange != NoticeContextChange.PreserveOriginThenClear || originHost == null) {
+                                NoticeOriginMerge(null, emptyList())
+                            } else try { preserveNoticeOrigin(owner, originHost) } catch (_: Exception) { null }
+                            val draftWarning = when {
+                                !saved || originMerge == null -> " 当前草稿保存失败，请检查设备存储。"
+                                originMerge.droppedModes.isNotEmpty() -> " " + draftNotKeptText(originMerge.droppedModes)
+                                else -> ""
+                            }
+                            if (noticeChange != NoticeContextChange.Keep && originMerge != null) leaveNoticeContext(owner)
+                            application.deviceSelection.disconnect()
+                            val next = deviceSnapshot.copy(currentDeviceId = null)
+                            deviceSnapshot = next
+                            val storageWarning = try { deviceStore.save(next); "" } catch (_: Exception) { " 无法保存本机的目标选择。" }
+                            restoreWorkspace(null, null)
+                            directoryOrigin = AppScreen.Main.name
+                            directoryEntry = DirectoryEntry.Other
+                            activeScreen = AppScreen.AddDevice.name
+                            accessNotice = reason + draftWarning + storageWarning
+                        }
+                    }
+                } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                  catch (_: Exception) { /* Keep the last invitation until the directory refreshes. */ }
+                delay(4000)
+            }
+        }
+    }
+    if (accessNotice.isNotEmpty()) TitledAlertDialog(onDismissRequest={accessNotice=""},title = "目标访问已结束",
+        text={Text(accessNotice+" 请在我的电脑中选择可用目标。")},
+        confirmButton={TextButton(onClick={accessNotice=""}){Text("查看电脑")}})
+    shellNotices.firstOrNull()?.let { (noticeTitle, noticeText) ->
+        fun dismiss() { shellNotices = ArrayList(shellNotices.drop(1)) }
+        TitledAlertDialog(onDismissRequest = ::dismiss, title = noticeTitle, text = { Text(noticeText) },
+            confirmButton = { TextButton(onClick = ::dismiss) { Text("确定") } })
+    }
+    visibleInvitation?.let { peer ->
+        fun respond(allow: Boolean) {
+            if (acceptingRequest != null) return
+            acceptingRequest = peer.request
+            invitationDenied = false
+            invitationError = ""
+            val origin = activeScreen
+            appScope.launch {
+                try {
+                    application.cloudDirectory.pair(peer, if (allow) "accept" else "revoke")
+                    if (allow && origin == activeScreen && acceptingRequest == peer.request &&
+                        peer.request !in dismissedRequests && application.cloudDirectory.signedIn.value &&
+                        application.cloudNotices.open.value == null) {
+                        invitedComputer = peer.id
+                        directoryOrigin = origin
+                        directoryEntry = DirectoryEntry.Other
+                        activeScreen = AppScreen.AddDevice.name
+                    }
+                    if (invitation?.request == peer.request) invitation = null
+                } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+                  catch (error: Exception) {
+                      if (acceptingRequest == peer.request) {
+                          invitationDenied = error is CloudError && error.code == "membership_required"
+                          if (!invitationDenied) invitationError = describeCloudError(error)
+                      }
+                  }
+                finally { if (acceptingRequest == peer.request) acceptingRequest = null }
+            }
+        }
+        TitledAlertDialog(onDismissRequest={ if (acceptingRequest == null) deferInvitation(peer) },title = "电脑请求连接",
+            text={Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(peer.label + " 请求与这台手机整机配对。配对后可访问该电脑共享的所有目标。" +
+                    (if (peer.hasLegacyAccess) "拒绝会同时撤销之前的目标权限。" else ""))
+                val message = if (invitationDenied) membershipNotice.orEmpty() else invitationError
+                if (message.isNotEmpty()) Text(message, color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            }},
+            confirmButton={TextButton(enabled=acceptingRequest == null,onClick={respond(true)}){Text("同意连接")}},
+            dismissButton={TextButton(enabled=acceptingRequest == null,onClick={respond(false)}){Text("拒绝连接")}})
+    }
 
-    LaunchedEffect(activeScreen, codingSessionId, currentDevice?.id, codingRepository) {
-        if (activeScreen != AppScreen.CodingChat.name || codingSessionId.isNullOrBlank()) {
+    LaunchedEffect(activeScreen, codingSessionId, currentDevice?.id, codingRepository, canOperate) {
+        if (!canOperate || activeScreen != AppScreen.CodingChat.name || codingSessionId.isNullOrBlank()) {
             codingPlanModeEnabled = null
             codingPlanModeToggleInProgress = false
             return@LaunchedEffect
@@ -520,8 +1010,8 @@ internal fun MyCodexApp(
         }
     }
 
-    LaunchedEffect(activeScreen, officeSessionId, currentDevice?.id, officeRepository) {
-        if (activeScreen != AppScreen.OfficeChat.name || officeSessionId.isNullOrBlank()) {
+    LaunchedEffect(activeScreen, officeSessionId, currentDevice?.id, officeRepository, canOperate) {
+        if (!canOperate || activeScreen != AppScreen.OfficeChat.name || officeSessionId.isNullOrBlank()) {
             officePlanModeEnabled = null
             officePlanModeToggleInProgress = false
             return@LaunchedEffect
@@ -539,42 +1029,94 @@ internal fun MyCodexApp(
     }
 
     fun goBack() {
-        if (application.deviceSelection.state.value.switching) {
-            application.cancelDeviceSelection()
+        if (returningFromNotice) return
+        val onDirectory = activeScreen == AppScreen.AddDevice.name
+        if (onDirectory) application.cloudNotices.open.value = null
+        when (backDuringSwitch(application.deviceSelection.state.value.switching, userSelections > 0, onDirectory)) {
+            BackDuringSwitch.CancelAndStay -> { application.cancelDeviceSelection(); return }
+            BackDuringSwitch.CancelAndNavigate -> application.cancelDeviceSelection()
+            BackDuringSwitch.Navigate -> Unit
+        }
+        val origin = noticeOrigin
+        val owner = account
+        var noticeDrafts: JSONObject? = null
+        val noticeDecision = noticeBack(origin, owner, activeScreen in setOf(AppScreen.CodingChat.name, AppScreen.OfficeChat.name)) {
+            workspaceStateStore.noticeDrafts(checkNotNull(owner)).also { noticeDrafts = it }
+        }
+        if (noticeDecision == NoticeBack.ForgetThenNormal) {
+            noticeOrigin = null
+            noticeHost = null
+            owner?.let(workspaceStateStore::clearNoticeDrafts)
+        }
+        if (noticeDecision == NoticeBack.ReturnToOrigin && origin != null && owner != null) {
+            val drafts = checkNotNull(noticeDrafts)
+            returningFromNotice = true
+            returnTargetUnavailable = false
+            val targetId = noticeHost
+            fun originDraftsAreSaved(): Boolean {
+                if (targetId == null || targetId == currentDevice?.hostId) return false
+                return try { workspaceStateStore.hasSavedNoticeDrafts(owner, targetId) } catch (_: Exception) { false }
+            }
+            val from = navigation.workspaceSnapshot().toString()
+            appScope.launch {
+                try {
+                    val route = JSONObject(origin)
+                    if (targetId != null && targetId != currentDevice?.hostId) {
+                        val target = directory.targets().find { it.id == targetId && it.grant == "approved" }
+                        if (from != navigation.workspaceSnapshot().toString() || application.cloudNotices.open.value != null) return@launch
+                        if (target == null) { returnTargetUnavailable = originDraftsAreSaved(); workError = "原目标已停止共享。"; return@launch }
+                        connectTarget(target, returningFromNotice = true)?.let { failure ->
+                            if (failure != SelectionCancelledSilently) { returnTargetUnavailable = originDraftsAreSaved(); workError = failure }
+                            return@launch
+                        }
+                    } else if (targetId == null && currentDevice != null) {
+                        // A background reconnect of the notice's target is moot once Back leaves it.
+                        if (application.deviceSelection.state.value.switching) application.cancelDeviceSelection()
+                        application.deviceSelection.state.first { !it.switching }
+                        if (from != navigation.workspaceSnapshot().toString() || application.cloudNotices.open.value != null) return@launch
+                        saveCurrentWorkspace()
+                        saveDeviceSnapshot(deviceSnapshot.copy(currentDeviceId = null))
+                        application.deviceSelection.disconnect()
+                        restoreWorkspace(null, null)
+                    }
+                    restoreNoticeDraft(codingTransient, drafts.optJSONObject("coding"), currentDevice?.hostId == targetId)
+                    restoreNoticeDraft(officeTransient, drafts.optJSONObject("office"), currentDevice?.hostId == targetId)
+                    navigation.restoreWorkspace(route)
+                    noticeOrigin = null
+                    noticeHost = null
+                    workspaceStateStore.clearNoticeDrafts(owner)
+                } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                catch (e: Exception) {
+                    returnTargetUnavailable = originDraftsAreSaved()
+                    workError = describeCloudError(e)
+                }
+                finally { returningFromNotice = false }
+            }
             return
         }
+        when (focusAfterBack(activeScreen, directoryEntry)) {
+            BackFocus.WorkMenu -> mainRestoreFocusTarget = AppFocusTarget.WorkMenu
+            BackFocus.TargetButton -> restoreTargetFocus = true
+            BackFocus.ProfileAbout -> {
+                mainRestoreFocusTarget = AppFocusTarget.ProfileAbout
+                selectedRoute = MainTabDestination.Profile.route
+            }
+            BackFocus.None -> Unit
+        }
         when (activeScreen) {
+            AppScreen.Inbox.name, AppScreen.About.name, AppScreen.UserCenter.name, AppScreen.ModelProviders.name -> activeScreen = AppScreen.Main.name
             AppScreen.AddDevice.name -> {
-                pairingTransient.clearTransientState()
-                deviceRestoreFocusTarget = AppFocusTarget.DeviceAddButton
-                activeScreen = AppScreen.DeviceManagement.name
+                val returnTo = directoryOrigin
+                directoryOrigin = AppScreen.Main.name
+                directoryEntry = DirectoryEntry.Other
+                activeScreen = returnTo
             }
-            AppScreen.DeviceDetail.name -> {
-                detailDeviceId?.let { deviceRestoreFocusTarget = AppFocusTarget.deviceRow(it) }
-                activeScreen = AppScreen.DeviceManagement.name
-            }
-            AppScreen.DeviceManagement.name -> {
-                mainRestoreFocusTarget = AppFocusTarget.ProfileDeviceManagement
+            AppScreen.CloudAccount.name -> {
+                mainRestoreFocusTarget = AppFocusTarget.ProfileCloudAccount
                 selectedRoute = MainTabDestination.Profile.route
                 activeScreen = AppScreen.Main.name
             }
-            AppScreen.UserCenter.name -> {
-                mainRestoreFocusTarget = AppFocusTarget.ProfileUserCenter
-                selectedRoute = MainTabDestination.Profile.route
-                activeScreen = AppScreen.Main.name
-            }
-            AppScreen.WindowsSettings.name -> {
-                if (settingsOriginDeviceId != null) {
-                    detailDeviceId = settingsOriginDeviceId
-                    settingsOriginDeviceId = null
-                    restoreDeviceSettingsFocus = true
-                    activeScreen = AppScreen.DeviceDetail.name
-                } else {
-                    mainRestoreFocusTarget = AppFocusTarget.ProfileWindowsSettings
-                    selectedRoute = MainTabDestination.Profile.route
-                    activeScreen = AppScreen.Main.name
-                }
-            }
+            AppScreen.WindowsSettings.name -> activeScreen = AppScreen.Main.name
             AppScreen.LocalSettings.name -> {
                 mainRestoreFocusTarget = AppFocusTarget.ProfileLocalSettings
                 selectedRoute = MainTabDestination.Profile.route
@@ -594,14 +1136,14 @@ internal fun MyCodexApp(
             }
             AppScreen.CodingChat.name -> {
                 codingChatMenuExpanded = false
-                codingSessionId?.let { codingRestoreFocusTarget = AppFocusTarget.codingSession(it) }
+                codingRestoreFocusTarget = null
                 activeScreen = AppScreen.CodingSessions.name
             }
             AppScreen.CodingSessionSettings.name -> {
                 activeScreen = AppScreen.CodingChat.name
             }
             AppScreen.CodingSessions.name -> {
-                codingWorkspaceId?.let { codingRestoreFocusTarget = AppFocusTarget.codingWorkspace(it) }
+                codingRestoreFocusTarget = null
                 codingSessionCreateStatusText = null
                 codingSessionCreateInProgress = false
                 codingSessionCreateDialogVisible = false
@@ -610,7 +1152,7 @@ internal fun MyCodexApp(
             }
             AppScreen.OfficeChat.name -> {
                 officeChatMenuExpanded = false
-                officeSessionId?.let { officeRestoreFocusTarget = AppFocusTarget.codingSession(it) }
+                officeRestoreFocusTarget = null
                 selectedRoute = MainTabDestination.Office.route
                 activeScreen = AppScreen.Main.name
             }
@@ -625,21 +1167,26 @@ internal fun MyCodexApp(
         goBack()
     }
 
+    val accountForm = activeScreen == AppScreen.CloudAccount.name || activeScreen == AppScreen.AddDevice.name && !signedIn
+    var accountPurpose by rememberSaveable(account, accountForm) { mutableStateOf("login") }
+    val canGoBack = if (signedIn) activeScreen != AppScreen.Main.name else accountPurpose != "login"
     val title = when (activeScreen) {
-        AppScreen.DeviceManagement.name -> "设备管理"
-        AppScreen.AddDevice.name -> "新增设备"
-        AppScreen.DeviceDetail.name -> "设备详情"
-        AppScreen.UserCenter.name -> "用户中心"
-        AppScreen.CodingSessions.name -> "会话"
-        AppScreen.CodingChat.name -> codingSessionTitle ?: "聊天"
-        AppScreen.CodingSessionSettings.name -> "模型与权限"
-        AppScreen.OfficeChat.name -> officeSessionTitle ?: "办公"
-        AppScreen.OfficeSessionSettings.name -> "模型与权限"
-        AppScreen.WindowsSettings.name -> "当前设备设置 · ${currentDevice?.displayName.orEmpty()}"
-        AppScreen.WindowsDefaultsSettings.name -> "默认模型与权限 · ${currentDevice?.displayName.orEmpty()}"
-        AppScreen.WindowsCustomApprovalSettings.name -> "自定义权限 · ${currentDevice?.displayName.orEmpty()}"
-        AppScreen.WindowsOfficialSettings.name -> "Codex 高级设置 · ${currentDevice?.displayName.orEmpty()}"
-        AppScreen.LocalSettings.name -> "本机设置"
+        AppScreen.CloudAccount.name -> accountFormTitle(accountPurpose, signedIn)
+        AppScreen.AddDevice.name -> if (signedIn) "我的电脑" else accountFormTitle(accountPurpose, false)
+        AppScreen.Inbox.name -> "任务提醒"
+        AppScreen.About.name -> "关于与帮助"
+        AppScreen.UserCenter.name -> "模型账号与用量"
+        AppScreen.ModelProviders.name -> windowTitle("模型提供商", currentDevice?.displayName)
+        AppScreen.CodingSessions.name -> windowTitle("会话", codingWorkspaceTitle)
+        AppScreen.CodingChat.name -> codingSessionTitle?.takeIf { it.isNotBlank() } ?: "聊天"
+        AppScreen.CodingSessionSettings.name -> windowTitle("模型与权限", codingSessionTitle)
+        AppScreen.OfficeChat.name -> officeSessionTitle?.takeIf { it.isNotBlank() } ?: "办公"
+        AppScreen.OfficeSessionSettings.name -> windowTitle("模型与权限", officeSessionTitle)
+        AppScreen.WindowsSettings.name -> windowTitle("当前目标设置", currentDevice?.displayName)
+        AppScreen.WindowsDefaultsSettings.name -> windowTitle("默认模型与权限", currentDevice?.displayName)
+        AppScreen.WindowsCustomApprovalSettings.name -> windowTitle("自定义权限", currentDevice?.displayName)
+        AppScreen.WindowsOfficialSettings.name -> windowTitle("Codex 高级设置", currentDevice?.displayName)
+        AppScreen.LocalSettings.name -> "设置"
         else -> selectedDestination.label
     }
 
@@ -654,7 +1201,7 @@ internal fun MyCodexApp(
     }
 
     fun showCreateCodingSessionDialog() {
-        if (codingWorkspaceId.isNullOrBlank() || codingSessionCreateInProgress) {
+        if (!canOperate || codingWorkspaceId.isNullOrBlank() || codingSessionCreateInProgress) {
             return
         }
 
@@ -666,14 +1213,14 @@ internal fun MyCodexApp(
     fun createCodingSession(titleText: String) {
         val workspaceId = codingWorkspaceId
         val submittedTitle = titleText.trim()
-        if (workspaceId.isNullOrBlank() || submittedTitle.isBlank() || codingSessionCreateInProgress) {
+        if (!canOperate || workspaceId.isNullOrBlank() || submittedTitle.isBlank() || codingSessionCreateInProgress) {
             return
         }
 
         codingTransient.clearSessionCreateTitle()
-        appScope.launch {
+        remoteScope.launch {
             codingSessionCreateInProgress = true
-            codingSessionCreateStatusText = "正在新建会话。"
+            codingSessionCreateStatusText = CreatingSessionStatus
             val result = codingRepository.createSession(workspaceId, submittedTitle)
             codingSessionCreateInProgress = false
             if (result.state == CodingSessionCreateState.Created && result.session != null) {
@@ -683,7 +1230,7 @@ internal fun MyCodexApp(
                 codingTransient.clearSessionCreateTitle()
                 activeScreen = AppScreen.CodingSessions.name
             } else {
-                codingSessionCreateStatusText = "新建会话失败：${result.errorCode ?: "unknown"}"
+                codingSessionCreateStatusText = "新建会话失败：${remoteWriteErrorText(result.errorCode ?: "unknown")}"
             }
         }
     }
@@ -699,7 +1246,7 @@ internal fun MyCodexApp(
     }
 
     fun showCreateOfficeSessionDialog() {
-        if (officeWorkspaceId.isNullOrBlank() || officeSessionCreateInProgress) {
+        if (!canOperate || officeWorkspaceId.isNullOrBlank() || officeSessionCreateInProgress) {
             return
         }
 
@@ -711,14 +1258,14 @@ internal fun MyCodexApp(
     fun createOfficeSession(titleText: String) {
         val workspaceId = officeWorkspaceId
         val submittedTitle = titleText.trim()
-        if (workspaceId.isNullOrBlank() || submittedTitle.isBlank() || officeSessionCreateInProgress) {
+        if (!canOperate || workspaceId.isNullOrBlank() || submittedTitle.isBlank() || officeSessionCreateInProgress) {
             return
         }
 
         officeTransient.clearSessionCreateTitle()
-        appScope.launch {
+        remoteScope.launch {
             officeSessionCreateInProgress = true
-            officeSessionCreateStatusText = "正在新建会话。"
+            officeSessionCreateStatusText = CreatingSessionStatus
             val result = officeRepository.createSession(workspaceId, submittedTitle)
             officeSessionCreateInProgress = false
             if (result.state == CodingSessionCreateState.Created && result.session != null) {
@@ -729,7 +1276,7 @@ internal fun MyCodexApp(
                 selectedRoute = MainTabDestination.Office.route
                 activeScreen = AppScreen.Main.name
             } else {
-                officeSessionCreateStatusText = "新建会话失败：${result.errorCode ?: "unknown"}"
+                officeSessionCreateStatusText = "新建会话失败：${remoteWriteErrorText(result.errorCode ?: "unknown")}"
             }
         }
     }
@@ -740,6 +1287,89 @@ internal fun MyCodexApp(
         codingSessionTitle = session.title
         codingSessionListReloadToken += 1
         activeScreen = AppScreen.CodingChat.name
+    }
+
+    LaunchedEffect(pendingNotice, account) {
+        val notice = pendingNotice ?: return@LaunchedEffect
+        val owner = account ?: return@LaunchedEffect
+        val from = navigation.workspaceSnapshot().toString()
+        val host = currentDevice?.hostId
+        // Cleared afterwards even when Back cancels its switch; otherwise every later switch would wait for it.
+        application.cloudNotices.open.handleOpened(notice) { try {
+            // Foreground reconnect may be unwinding. Let its coordinator release the old connection first.
+            application.deviceSelection.state.first { !it.switching }
+            if (notice.kind == "invite") {
+                val peer = directory.peers().find { it.state == "incoming" && it.request == notice.eventId }
+                if (owner != directory.accountId() || from != navigation.workspaceSnapshot().toString()) return@handleOpened
+                if (peer == null) workError = "这条配对邀请已失效或已处理。"
+                else if (invitationsSurfaceOn(activeScreen)) {
+                    dismissedRequests = ArrayList(dismissedRequests - peer.request)
+                    invitation = peer
+                }
+                return@handleOpened
+            }
+            val target = directory.targets().find { it.id == notice.targetId && it.grant == "approved" &&
+                (notice.bindingVersion == 0 || it.bindingVersion == notice.bindingVersion) }
+            if (from != navigation.workspaceSnapshot().toString() || owner != directory.sessions.accountId.value) {
+                return@handleOpened
+            }
+            if (target == null) {
+                workError = "提醒对应的目标已停止共享。"
+            } else {
+                if (noticeOrigin == null) workspaceStateStore.saveNoticeDrafts(owner, JSONObject()
+                    .put("coding", codingTransient.snapshot()).put("office", officeTransient.snapshot()))
+                val failure = connectTarget(target, notice)
+                if (failure == null) {
+                    showTargets = false
+                    selectedRequest = null
+                    codingChatMenuExpanded = false
+                    officeChatMenuExpanded = false
+                    codingFullForkDialogVisible = false
+                    codingCompactDialogVisible = false
+                    codingSessionCreateDialogVisible = false
+                    officeSessionCreateDialogVisible = false
+                    appScope.launch { drawer.close() }
+                    if (noticeOrigin == null) {
+                        noticeOrigin = JSONObject(from).put("noticeAccount", owner).toString()
+                        noticeHost = host
+                    }
+                    val office = notice.mode == "office"
+                    val known = recentStore?.lastForTarget(target.id, notice.mode)?.takeIf { it.session == notice.sessionId }
+                        ?: recent.find { it.target == target.id && it.mode == notice.mode && it.session == notice.sessionId }
+                    val sameSession = (if (office) officeSessionId else codingSessionId) == notice.sessionId
+                    navigation.openSession(known ?: RecentSession(target.id, target.label, notice.mode,
+                        if (office) officeWorkspaceId else codingWorkspaceId.takeIf { sameSession },
+                        if (office) officeWorkspaceTitle else codingWorkspaceTitle.takeIf { sameSession },
+                        notice.sessionId, (if (office) officeSessionTitle else codingSessionTitle).takeIf { sameSession } ?: notice.label))
+                    pendingConfirmed = false
+                    foregroundRefreshToken += 1
+                } else {
+                    workError = failure
+                    if (noticeOrigin == null) workspaceStateStore.clearNoticeDrafts(owner)
+                }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+        catch (e: Exception) { workError = describeCloudError(e) } }
+    }
+    LaunchedEffect(signedIn) {
+        if (!signedIn) {
+            invitedComputer = ""
+            dismissedRequests = arrayListOf()
+            acceptingRequest = null
+            invitationError = ""
+            application.cloudNotices.logout()
+            application.cancelDeviceSelection()
+            if (deviceSnapshot.devices.isNotEmpty() || application.deviceSelection.state.value.switching) {
+                try { saveCurrentWorkspace() } catch (_: Exception) { /* Keep the last durable draft. */ }
+                application.deviceSelection.disconnect()
+                deviceSnapshot = DeviceStoreSnapshot()
+                try { deviceStore.save(deviceSnapshot) } catch (_: Exception) {
+                    shellNotices = shellNotices.withNotice(LocalDataNotice, "无法清理本机保存的目标选择，请检查设备存储。")
+                }
+                restoreWorkspace(null, null)
+                activeScreen = AppScreen.AddDevice.name
+            }
+        }
     }
 
     fun openCreatedOfficeSession(session: CodingSession) {
@@ -776,14 +1406,14 @@ internal fun MyCodexApp(
     fun runFullFork(titleText: String) {
         val sessionId = codingSessionId
         val submittedTitle = titleText.trim()
-        if (sessionId.isNullOrBlank() || submittedTitle.isBlank() || codingThreadOperationInProgress) {
+        if (!canOperate || sessionId.isNullOrBlank() || submittedTitle.isBlank() || codingThreadOperationInProgress) {
             return
         }
 
         codingFullForkDialogVisible = false
         codingTransient.forkTitle = ""
         codingThreadOperationErrorText = null
-        appScope.launch {
+        remoteScope.launch {
             codingThreadOperationInProgress = true
             val result = codingRepository.forkSession(
                 sessionId = sessionId,
@@ -807,13 +1437,13 @@ internal fun MyCodexApp(
 
     fun runCompactContext() {
         val sessionId = codingSessionId
-        if (sessionId.isNullOrBlank() || codingThreadOperationInProgress) {
+        if (!canOperate || sessionId.isNullOrBlank() || codingThreadOperationInProgress) {
             return
         }
 
         codingCompactDialogVisible = false
         codingThreadOperationErrorText = null
-        appScope.launch {
+        remoteScope.launch {
             codingThreadOperationInProgress = true
             val result = codingRepository.compactSession(sessionId)
             codingThreadOperationInProgress = false
@@ -826,12 +1456,12 @@ internal fun MyCodexApp(
 
     fun resetCodingSessionDefaults() {
         val sessionId = codingSessionId
-        if (sessionId.isNullOrBlank() || codingThreadOperationInProgress) {
+        if (!canOperate || sessionId.isNullOrBlank() || codingThreadOperationInProgress) {
             return
         }
 
         codingThreadOperationErrorText = null
-        appScope.launch {
+        remoteScope.launch {
             codingThreadOperationInProgress = true
             val result = codingRepository.updateSessionSettings(
                 CodingSessionSettingsUpdate(
@@ -852,12 +1482,12 @@ internal fun MyCodexApp(
     fun toggleCodingPlanMode() {
         val sessionId = codingSessionId
         val current = codingPlanModeEnabled
-        if (sessionId.isNullOrBlank() || current == null || codingPlanModeToggleInProgress || codingThreadOperationInProgress) {
+        if (!canOperate || sessionId.isNullOrBlank() || current == null || codingPlanModeToggleInProgress || codingThreadOperationInProgress) {
             return
         }
 
         val next = !current
-        appScope.launch {
+        remoteScope.launch {
             codingPlanModeToggleInProgress = true
             val result = codingRepository.updateSessionSettings(
                 CodingSessionSettingsUpdate(
@@ -876,13 +1506,13 @@ internal fun MyCodexApp(
 
     fun resetOfficeSessionDefaults() {
         val sessionId = officeSessionId
-        if (sessionId.isNullOrBlank() || officeOperationInProgress) {
+        if (!canOperate || sessionId.isNullOrBlank() || officeOperationInProgress) {
             return
         }
 
-        appScope.launch {
+        remoteScope.launch {
             officeOperationInProgress = true
-            officeRepository.updateSessionSettings(
+            val result = officeRepository.updateSessionSettings(
                 CodingSessionSettingsUpdate(
                     sessionId = sessionId,
                     modelId = null,
@@ -891,18 +1521,19 @@ internal fun MyCodexApp(
                 ),
             )
             officeOperationInProgress = false
+            if (result.state != CodingSessionSettingsUpdateState.Completed) workError = "恢复会话默认设置失败，请检查目标连接。"
         }
     }
 
     fun toggleOfficePlanMode() {
         val sessionId = officeSessionId
         val current = officePlanModeEnabled
-        if (sessionId.isNullOrBlank() || current == null || officePlanModeToggleInProgress || officeOperationInProgress) {
+        if (!canOperate || sessionId.isNullOrBlank() || current == null || officePlanModeToggleInProgress || officeOperationInProgress) {
             return
         }
 
         val next = !current
-        appScope.launch {
+        remoteScope.launch {
             officePlanModeToggleInProgress = true
             val result = officeRepository.updateSessionSettings(
                 CodingSessionSettingsUpdate(
@@ -919,510 +1550,570 @@ internal fun MyCodexApp(
         }
     }
 
-    Scaffold(
-        modifier = modifier
-            .fillMaxSize()
-            .windowInsetsPadding(WindowInsets.safeDrawing),
-        containerColor = MaterialTheme.colorScheme.background,
-        contentColor = MaterialTheme.colorScheme.onBackground,
-        topBar = {
-            MyCodexTopBar(
-                title = title,
-                dynamicTitle = activeScreen != AppScreen.Main.name,
-                onBack = if (activeScreen != AppScreen.Main.name) {
-                    { goBack() }
-                } else {
-                    null
-                },
-                actions = {
-                    if (activeScreen == AppScreen.Main.name && selectedDestination == MainTabDestination.Office) {
-                        TopBarTextAction(
-                            text = "新建",
-                            testTag = "app_top_bar_create",
-                            onClick = { showCreateOfficeSessionDialog() },
-                            enabled = officeWorkspaceId != null && !officeSessionCreateInProgress,
-                        )
-                    }
-                    if (activeScreen == AppScreen.CodingSessions.name && codingWorkspaceId != null) {
-                        TopBarTextAction(
-                            text = "新建",
-                            testTag = "app_top_bar_create",
-                            onClick = { showCreateCodingSessionDialog() },
-                            enabled = !codingSessionCreateInProgress,
-                        )
-                    }
-                    if (activeScreen == AppScreen.CodingChat.name && codingSessionId != null) {
-                        Box {
+    if (workError.isNotEmpty()) {
+        fun dismissWorkError() { workError = ""; returnTargetUnavailable = false }
+        TitledAlertDialog(onDismissRequest = ::dismissWorkError,
+            title = "操作未完成", text = { Text(workError) },
+            confirmButton = { TextButton(onClick = ::dismissWorkError) { Text("确定") } },
+            dismissButton = if (returnTargetUnavailable && noticeOrigin != null) ({
+                TextButton(onClick = {
+                    // The original target's workspace was saved before switching to this notice.
+                    noticeOrigin = null
+                    noticeHost = null
+                    dismissWorkError()
+                    activeScreen = AppScreen.Main.name
+                }) { Text("留在当前目标") }
+            }) else null)
+    }
+    // Leaving a notice's target here ends its return context inside selectDevice.
+    if (showTargets && signedIn) TargetChooser({ directory.peers() to directory.targets() }, currentDevice?.hostId, deviceUiState,
+        onChoose = { target -> if (target.id == currentDevice?.hostId && canOperate) null else connectTarget(target) },
+        userSwitching = userSelections > 0, membershipNotice = membershipNotice,
+        onManage = {
+            showTargets = false
+            directoryOrigin = activeScreen
+            directoryEntry = DirectoryEntry.TargetChooser
+            activeScreen = AppScreen.AddDevice.name
+        }, onClose = { showTargets = false; restoreTargetFocus = true })
+    // The origin only describes the visit in progress; once My Computers is left any other way it is stale.
+    LaunchedEffect(activeScreen) {
+        if (activeScreen == AppScreen.AddDevice.name) {
+            invitation = null
+        } else {
+            directoryOrigin = AppScreen.Main.name
+            directoryEntry = DirectoryEntry.Other
+        }
+    }
+    val rootPage = activeScreen == AppScreen.Main.name
+    val workPage = rootPage && selectedDestination != MainTabDestination.Profile ||
+        activeScreen in setOf(AppScreen.CodingChat.name, AppScreen.OfficeChat.name, AppScreen.CodingSessions.name)
+    LaunchedEffect(restoreTargetFocus, showTargets, workPage) {
+        if (restoreTargetFocus && !showTargets) {
+            if (workPage && signedIn && !viewingFullMessage) {
+                androidx.compose.runtime.withFrameNanos { }
+                targetFocus.requestFocus()
+                appView.requestComposeAccessibilityFocus(TargetButtonTag)
+            }
+            restoreTargetFocus = false
+        }
+    }
+    WorkDrawer(drawer, signedIn && rootPage, menuFocus, pendingWork.size, currentDevice?.hostId, recent,
+        onPage = { page ->
+            appScope.launch {
+                drawer.close()
+                directoryOrigin = AppScreen.Main.name
+                directoryEntry = if (page == AppScreen.AddDevice) DirectoryEntry.Drawer else DirectoryEntry.Other
+                activeScreen = page.name
+            }
+        }, onRecent = { entry -> appScope.launch { drawer.close(); openRecent(entry) } },
+        providersSupported = providersSupported,
+        restoreMenuFocus = mainRestoreFocusTarget == AppFocusTarget.WorkMenu,
+        onMenuFocusRestored = { if (mainRestoreFocusTarget == AppFocusTarget.WorkMenu) mainRestoreFocusTarget = null }) {
+        Scaffold(
+            modifier = modifier
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing),
+            containerColor = MaterialTheme.colorScheme.background,
+            contentColor = MaterialTheme.colorScheme.onBackground,
+            topBar = {
+                MyCodexTopBar(
+                    title = if (viewingFullMessage) "完整消息" else title,
+                    // A session title is often a whole sentence. The chat keeps the room it would take; TalkBack reads all of it.
+                    dynamicTitle = !rootPage && activeScreen != AppScreen.CodingChat.name && activeScreen != AppScreen.OfficeChat.name,
+                    ownsPageTitle = !rootPage || viewingFullMessage,
+                    target = currentDevice?.displayName,
+                    onTarget = if (workPage && signedIn && !viewingFullMessage) ({ showTargets = true }) else null,
+                    announceTitleWithTarget = !rootPage,
+                    targetFocus = targetFocus,
+                    menuFocus = menuFocus,
+                    onMenu = if (rootPage && signedIn) ({ appScope.launch { drawer.open() }; Unit }) else null,
+                    onBack = if (canGoBack) {
+                        { backDispatcher?.onBackPressed() ?: goBack() }
+                    } else {
+                        null
+                    },
+                    actions = {
+                        sessionSave?.let { save -> TopBarTextAction("保存", "coding_session_settings_save", enabled = canOperate, onClick = save) }
+                        val draft = windowsSettingsState.draft
+                        val snapshot = windowsSettingsState.snapshot
+                        if (draft != null && snapshot != null && !windowsSettingsState.loading && !windowsSettingsState.saving) {
+                            val save: (() -> Unit)? = when (activeScreen) {
+                                AppScreen.WindowsDefaultsSettings.name -> if (draft.defaultsUpdate(snapshot) != null) ({ windowsSettingsController.saveDefaults {} }) else null
+                                AppScreen.WindowsCustomApprovalSettings.name -> if (draft.customApprovalUpdate(snapshot) != null) ({ windowsSettingsController.saveCustomApproval {} }) else null
+                                AppScreen.WindowsOfficialSettings.name -> if (draft.officialUpdate(snapshot) != null) ({ windowsSettingsController.saveOfficial {} }) else null
+                                else -> null
+                            }
+                            if (save != null) TopBarTextAction("保存", "target_settings_save", enabled = canOperate, onClick = save)
+                        }
+                        if (activeScreen == AppScreen.Main.name && selectedDestination == MainTabDestination.Office) {
                             TopBarTextAction(
-                                text = "更多",
-                                testTag = "app_top_bar_more",
-                                onClick = { codingChatMenuExpanded = true },
+                                text = "新建会话",
+                                testTag = "app_top_bar_create",
+                                onClick = { showCreateOfficeSessionDialog() },
+                                enabled = canOperate && officeWorkspaceId != null && !officeSessionCreateInProgress,
                             )
-                            DropdownMenu(
-                                expanded = codingChatMenuExpanded,
-                                onDismissRequest = { codingChatMenuExpanded = false },
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text("模型与权限") },
-                                    onClick = {
-                                        codingChatMenuExpanded = false
-                                        activeScreen = AppScreen.CodingSessionSettings.name
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("恢复默认") },
-                                    onClick = {
-                                        codingChatMenuExpanded = false
-                                        resetCodingSessionDefaults()
-                                    },
-                                    enabled = !codingThreadOperationInProgress,
-                                )
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            when {
-                                                codingPlanModeEnabled == true -> "关闭计划模式"
-                                                codingPlanModeEnabled == false -> "开启计划模式"
-                                                else -> "计划模式"
-                                            },
-                                        )
-                                    },
-                                    onClick = {
-                                        codingChatMenuExpanded = false
-                                        toggleCodingPlanMode()
-                                    },
-                                    enabled = !codingThreadOperationInProgress &&
-                                        !codingPlanModeToggleInProgress &&
-                                        codingPlanModeEnabled != null,
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("复制全部消息") },
-                                    onClick = {
-                                        codingChatMenuExpanded = false
-                                        copyAllCodingMessages()
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("完整分叉") },
-                                    onClick = {
-                                        codingChatMenuExpanded = false
-                                        showFullForkDialog()
-                                    },
-                                    enabled = !codingThreadOperationInProgress,
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("压缩上下文") },
-                                    onClick = {
-                                        codingChatMenuExpanded = false
-                                        codingCompactDialogVisible = true
-                                    },
-                                    enabled = !codingThreadOperationInProgress,
-                                )
+                        }
+                        if (activeScreen == AppScreen.CodingSessions.name && codingWorkspaceId != null) {
+                            TopBarTextAction(
+                                text = "新建会话",
+                                testTag = "app_top_bar_create",
+                                onClick = { showCreateCodingSessionDialog() },
+                                enabled = canOperate && !codingSessionCreateInProgress,
+                            )
+                        }
+                        if (!viewingFullMessage && activeScreen == AppScreen.CodingChat.name && codingSessionId != null) {
+                            Box {
+                                TopBarIconAction(R.drawable.ic_more_vert, "会话操作",
+                                    onClick = { codingChatMenuExpanded = true }, modifier = Modifier.testTag("app_top_bar_more"))
+                                DropdownMenu(
+                                    expanded = codingChatMenuExpanded,
+                                    onDismissRequest = { codingChatMenuExpanded = false },
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("模型与权限") },
+                                        enabled = canOperate,
+                                        onClick = {
+                                            codingChatMenuExpanded = false
+                                            activeScreen = AppScreen.CodingSessionSettings.name
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("恢复默认") },
+                                        onClick = {
+                                            codingChatMenuExpanded = false
+                                            resetCodingSessionDefaults()
+                                        },
+                                        enabled = canOperate && !codingThreadOperationInProgress,
+                                    )
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                when {
+                                                    codingPlanModeEnabled == true -> "关闭计划模式"
+                                                    codingPlanModeEnabled == false -> "开启计划模式"
+                                                    else -> "计划模式"
+                                                },
+                                            )
+                                        },
+                                        onClick = {
+                                            codingChatMenuExpanded = false
+                                            toggleCodingPlanMode()
+                                        },
+                                        enabled = canOperate && !codingThreadOperationInProgress &&
+                                            !codingPlanModeToggleInProgress &&
+                                            codingPlanModeEnabled != null,
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("复制已加载的消息") },
+                                        onClick = {
+                                            codingChatMenuExpanded = false
+                                            copyAllCodingMessages()
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("完整分叉") },
+                                        onClick = {
+                                            codingChatMenuExpanded = false
+                                            showFullForkDialog()
+                                        },
+                                        enabled = canOperate && !codingThreadOperationInProgress,
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("压缩上下文") },
+                                        onClick = {
+                                            codingChatMenuExpanded = false
+                                            codingCompactDialogVisible = true
+                                        },
+                                        enabled = canOperate && !codingThreadOperationInProgress,
+                                    )
+                                }
                             }
                         }
-                    }
-                    if (activeScreen == AppScreen.OfficeChat.name && officeSessionId != null) {
-                        Box {
-                            TopBarTextAction(
-                                text = "更多",
-                                testTag = "app_top_bar_more",
-                                onClick = { officeChatMenuExpanded = true },
-                            )
-                            DropdownMenu(
-                                expanded = officeChatMenuExpanded,
-                                onDismissRequest = { officeChatMenuExpanded = false },
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text("模型与权限") },
-                                    onClick = {
-                                        officeChatMenuExpanded = false
-                                        activeScreen = AppScreen.OfficeSessionSettings.name
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("恢复默认") },
-                                    onClick = {
-                                        officeChatMenuExpanded = false
-                                        resetOfficeSessionDefaults()
-                                    },
-                                    enabled = !officeOperationInProgress,
-                                )
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            when {
-                                                officePlanModeEnabled == true -> "关闭计划模式"
-                                                officePlanModeEnabled == false -> "开启计划模式"
-                                                else -> "计划模式"
-                                            },
-                                        )
-                                    },
-                                    onClick = {
-                                        officeChatMenuExpanded = false
-                                        toggleOfficePlanMode()
-                                    },
-                                    enabled = !officeOperationInProgress &&
-                                        !officePlanModeToggleInProgress &&
-                                        officePlanModeEnabled != null,
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("复制全部消息") },
-                                    onClick = {
-                                        officeChatMenuExpanded = false
-                                        copyAllOfficeMessages()
-                                    },
-                                )
+                        if (!viewingFullMessage && activeScreen == AppScreen.OfficeChat.name && officeSessionId != null) {
+                            Box {
+                                TopBarIconAction(R.drawable.ic_more_vert, "会话操作",
+                                    onClick = { officeChatMenuExpanded = true }, modifier = Modifier.testTag("app_top_bar_more"))
+                                DropdownMenu(
+                                    expanded = officeChatMenuExpanded,
+                                    onDismissRequest = { officeChatMenuExpanded = false },
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("模型与权限") },
+                                        enabled = canOperate,
+                                        onClick = {
+                                            officeChatMenuExpanded = false
+                                            activeScreen = AppScreen.OfficeSessionSettings.name
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("恢复默认") },
+                                        onClick = {
+                                            officeChatMenuExpanded = false
+                                            resetOfficeSessionDefaults()
+                                        },
+                                        enabled = canOperate && !officeOperationInProgress,
+                                    )
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                when {
+                                                    officePlanModeEnabled == true -> "关闭计划模式"
+                                                    officePlanModeEnabled == false -> "开启计划模式"
+                                                    else -> "计划模式"
+                                                },
+                                            )
+                                        },
+                                        onClick = {
+                                            officeChatMenuExpanded = false
+                                            toggleOfficePlanMode()
+                                        },
+                                        enabled = canOperate && !officeOperationInProgress &&
+                                            !officePlanModeToggleInProgress &&
+                                            officePlanModeEnabled != null,
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("复制已加载的消息") },
+                                        onClick = {
+                                            officeChatMenuExpanded = false
+                                            copyAllOfficeMessages()
+                                        },
+                                    )
+                                }
                             }
                         }
+                    },
+                )
+            },
+            bottomBar = {
+                if (activeScreen == AppScreen.Main.name) {
+                    MyCodexBottomNavigation(
+                        selectedDestination = selectedDestination,
+                        onDestinationSelected = { selectedRoute = it.route },
+                    )
+                }
+            },
+        ) { innerPadding ->
+            when (activeScreen) {
+                AppScreen.About.name -> AboutPage(updateState, diagnosticsShareStatus, updateController::checkManually, {
+                    appScope.launch {
+                            diagnosticsShareStatus = "正在整理诊断日志…"
+                            try {
+                                val shareIntent = withContext(Dispatchers.IO) {
+                                    MobileDiagnostics.prepareShareIntent(context)
+                                }
+                                context.startActivity(Intent.createChooser(shareIntent, "分享 MyCodex 诊断日志"))
+                                diagnosticsShareStatus = "已打开系统分享，请选择 QQ、微信或其他应用发送日志。"
+                            } catch (error: Exception) {
+                                MobileDiagnostics.warn("Diagnostics", "share_report_failed", error)
+                                diagnosticsShareStatus = "无法分享诊断日志，请稍后重试。"
+                            }
+                        }
+                }, innerPadding)
+                AppScreen.Inbox.name -> InboxPage(directory, pendingWork,
+                    inboxPendingEmptyText(currentDevice != null, canOperate, pendingConfirmed), currentDevice?.displayName, recent,
+                    ::showRequest, { application.cloudNotices.open.value = it }, innerPadding,
+                    application.cloudNotices.revision.collectAsState().value, foregroundResumeCount)
+                AppScreen.CloudAccount.name, AppScreen.AddDevice.name -> if (!signedIn || activeScreen == AppScreen.CloudAccount.name) com.mycodex.mobile.cloud.CloudAccountPage(
+                    application.cloudDirectory,signedIn,innerPadding,
+                    purpose = accountPurpose, onPurposeChange = { accountPurpose = it },
+                    onContinue = { activeScreen = AppScreen.AddDevice.name },
+                    onLogout = { activeScreen = AppScreen.CloudAccount.name },
+                    onBack = { if (signedIn) goBack() else (context as? android.app.Activity)?.finish() },
+                    onAccountDeleted = { deleted ->
+                        // Unbind first so the sign-out cleanup, ON_STOP and autosave cannot write the drafts back.
+                        if (navigation.boundAccountId == deleted) {
+                            restoreWorkspace(null, null, keepPage = true)
+                            navigation.boundAccountId = null
+                        }
+                        noticeOrigin = null
+                        noticeHost = null
+                        recent = emptyList()
+                        try {
+                            DeviceWorkspaceStateStore.purgeAccount(context, deleted)
+                            RecentSessions(context.getSharedPreferences("recent_sessions", Context.MODE_PRIVATE), deleted).purge()
+                        } catch (_: Exception) {
+                            shellNotices = shellNotices.withNotice(LocalDataNotice, "账号已注销，但无法清除本机保存的草稿和最近会话，请检查设备存储。")
+                        }
+                    },
+                ) else CloudDirectoryPage(
+                    directory = application.cloudDirectory,
+                    initialComputer = invitedComputer,
+                    onInitialComputerConsumed = { invitedComputer="" },
+                    selection = deviceUiState,
+                    currentTargetName = currentDevice?.displayName,
+                    onConnect = { binding ->
+                        selectDevice(ManagedDevice(binding, System.currentTimeMillis(), null))
+                    },
+                    contentPadding = innerPadding,
+                    userSwitching = userSelections > 0,
+                )
+                AppScreen.UserCenter.name -> UserCenterPage(
+                    deviceId = currentDevice?.id,
+                    repository = userCenterRepository,
+                    foregroundRefreshToken = foregroundRefreshToken,
+                    contentPadding = innerPadding,
+                )
+                AppScreen.ModelProviders.name -> ModelProvidersPage(
+                    controller = modelProvidersController,
+                    connected = canOperate,
+                    foregroundRefreshToken = foregroundRefreshToken,
+                    contentPadding = innerPadding,
+                )
+                AppScreen.CodingSessions.name -> {
+                    val workspaceId = codingWorkspaceId
+                    if (workspaceId == null) {
+                        activeScreen = AppScreen.Main.name
+                    } else {
+                        CodingSessionListPage(
+                            canOperate = canOperate,
+                            workspaceId = workspaceId,
+                            workspaceTitle = codingWorkspaceTitle ?: workspaceId,
+                            repository = codingRepository,
+                            listState = codingSessionListState,
+                            restoreFocusTarget = codingRestoreFocusTarget,
+                            onFocusRestored = { codingRestoreFocusTarget = null },
+                            externalStatusText = codingSessionCreateStatusText,
+                            targetId = currentDevice?.id,
+                            reloadToken = codingSessionListReloadToken,
+                            foregroundRefreshToken = foregroundRefreshToken,
+                            pendingSessionIds = pendingSessionIds,
+                            onOpenSession = { session: CodingSession ->
+                                codingSessionId = session.id
+                                codingSessionTitle = session.title
+                                codingSessionCreateStatusText = null
+                                activeScreen = AppScreen.CodingChat.name
+                            },
+                            contentPadding = innerPadding,
+                        )
                     }
-                },
-            )
-        },
-        bottomBar = {
-            if (activeScreen == AppScreen.Main.name) {
-                MyCodexBottomNavigation(
-                    selectedDestination = selectedDestination,
-                    onDestinationSelected = { selectedRoute = it.route },
+                }
+                AppScreen.CodingChat.name -> {
+                    val sessionId = codingSessionId
+                    if (sessionId == null) {
+                        activeScreen = AppScreen.CodingSessions.name
+                    } else key(currentDevice?.hostId, sessionId) {
+                        CodingMessageListPage(
+                            sessionId = sessionId,
+                            deviceId = currentDevice?.id,
+                            sessionTitle = codingSessionTitle ?: sessionId,
+                            workspaceId = codingWorkspaceId,
+                            repository = codingRepository,
+                            contentPadding = innerPadding,
+                            onFullMessage = { viewingFullMessage = it },
+                            canOperate = canOperate,
+                            pendingAction = {
+                                requestInChat?.let { item -> WorkRow("待处理", item.title, !selectionState.switching) { showRequest(item) } }
+                                if (!deviceUiState.connected) Text("目标尚未连接，草稿保留在这里。", Modifier.padding(horizontal = 16.dp))
+                            },
+                            onMessagesChanged = { codingChatMessages = it },
+                            onSessionsChanged = { codingSessionListReloadToken += 1 },
+                            onOpenCreatedSession = { openCreatedCodingSession(it) },
+                            onMessageSent = notificationSounds::playMessageSent,
+                            // The uncertain send landed: a deliberate repeat must get a new operation ID.
+                            onSubmissionStarted = ::saveSubmissionNow,
+                            foregroundRefreshToken = foregroundRefreshToken,
+                            retainedDraft = codingTransient,
+                        )
+                    }
+                }
+                AppScreen.CodingSessionSettings.name -> {
+                    val sessionId = codingSessionId
+                    if (sessionId == null) {
+                        activeScreen = AppScreen.CodingSessions.name
+                    } else {
+                        CodingSessionSettingsPage(
+                            canOperate = canOperate,
+                            onToolbarSave = { sessionSave = it },
+                            sessionId = sessionId,
+                            sessionTitle = codingSessionTitle ?: sessionId,
+                            repository = codingRepository,
+                            onSaved = {
+                                activeScreen = AppScreen.CodingChat.name
+                            },
+                            contentPadding = innerPadding,
+                        )
+                    }
+                }
+                AppScreen.OfficeChat.name -> {
+                    val sessionId = officeSessionId
+                    if (sessionId == null) {
+                        selectedRoute = MainTabDestination.Office.route
+                        activeScreen = AppScreen.Main.name
+                    } else key(currentDevice?.hostId, sessionId) {
+                        CodingMessageListPage(
+                            sessionId = sessionId,
+                            deviceId = currentDevice?.id,
+                            sessionTitle = officeSessionTitle ?: sessionId,
+                            workspaceId = officeWorkspaceId,
+                            repository = officeRepository,
+                            contentPadding = innerPadding,
+                            onFullMessage = { viewingFullMessage = it },
+                            canOperate = canOperate,
+                            pendingAction = {
+                                requestInChat?.let { item -> WorkRow("待处理", item.title, !selectionState.switching) { showRequest(item) } }
+                                if (!deviceUiState.connected) Text("目标尚未连接，草稿保留在这里。", Modifier.padding(horizontal = 16.dp))
+                            },
+                            onMessagesChanged = { officeChatMessages = it },
+                            onSessionsChanged = { officeSessionListReloadToken += 1 },
+                            onOpenCreatedSession = { openCreatedOfficeSession(it) },
+                            onMessageSent = notificationSounds::playMessageSent,
+                            // The uncertain send landed: a deliberate repeat must get a new operation ID.
+                            onSubmissionStarted = ::saveSubmissionNow,
+                            foregroundRefreshToken = foregroundRefreshToken,
+                            retainedDraft = officeTransient,
+                        )
+                    }
+                }
+                AppScreen.OfficeSessionSettings.name -> {
+                    val sessionId = officeSessionId
+                    if (sessionId == null) {
+                        selectedRoute = MainTabDestination.Office.route
+                        activeScreen = AppScreen.Main.name
+                    } else {
+                        CodingSessionSettingsPage(
+                            canOperate = canOperate,
+                            onToolbarSave = { sessionSave = it },
+                            sessionId = sessionId,
+                            sessionTitle = officeSessionTitle ?: sessionId,
+                            repository = officeRepository,
+                            onSaved = {
+                                activeScreen = AppScreen.OfficeChat.name
+                            },
+                            contentPadding = innerPadding,
+                        )
+                    }
+                }
+                AppScreen.WindowsSettings.name -> WindowsSettingsRootPage(
+                    deviceName = currentDevice?.displayName,
+                    state = windowsSettingsState,
+                    restoreFocusTarget = windowsSettingsRestoreFocusTarget,
+                    onFocusRestored = { windowsSettingsRestoreFocusTarget = null },
+                    onOpenDefaults = {
+                        activeScreen = AppScreen.WindowsDefaultsSettings.name
+                    },
+                    onOpenCustomApproval = {
+                        activeScreen = AppScreen.WindowsCustomApprovalSettings.name
+                    },
+                    onOpenOfficial = {
+                        activeScreen = AppScreen.WindowsOfficialSettings.name
+                    },
+                    onReload = { windowsSettingsController.load() },
+                    contentPadding = innerPadding,
+                )
+                AppScreen.WindowsDefaultsSettings.name -> WindowsDefaultsSettingsPage(
+                    toolbarOwnsSave = true,
+                    state = windowsSettingsState,
+                    controller = windowsSettingsController,
+                    onSaved = {
+                        windowsSettingsRestoreFocusTarget = WindowsSettingsFocusTarget.Defaults
+                        activeScreen = AppScreen.WindowsSettings.name
+                    },
+                    contentPadding = innerPadding,
+                )
+                AppScreen.WindowsCustomApprovalSettings.name -> WindowsCustomApprovalSettingsPage(
+                    toolbarOwnsSave = true,
+                    state = windowsSettingsState,
+                    controller = windowsSettingsController,
+                    onSaved = {
+                        windowsSettingsRestoreFocusTarget = WindowsSettingsFocusTarget.CustomApproval
+                        activeScreen = AppScreen.WindowsSettings.name
+                    },
+                    contentPadding = innerPadding,
+                )
+                AppScreen.WindowsOfficialSettings.name -> WindowsOfficialSettingsPage(
+                    toolbarOwnsSave = true,
+                    state = windowsSettingsState,
+                    controller = windowsSettingsController,
+                    onSaved = {
+                        windowsSettingsRestoreFocusTarget = WindowsSettingsFocusTarget.Official
+                        activeScreen = AppScreen.WindowsSettings.name
+                    },
+                    contentPadding = innerPadding,
+                )
+                AppScreen.LocalSettings.name -> LocalSettingsPage(
+                    themeMode = themeMode,
+                    focusRequest = themeFocusRequest,
+                    onFocusRestored = onThemeFocusRestored,
+                    onThemeModeSelected = onThemeModeSelected,
+                    notificationSoundSettings = notificationSoundSettings,
+                    onNotificationSoundSettingChanged = { cue, enabled ->
+                        if (notificationSounds.updateSetting(cue, enabled)) {
+                            notificationSoundSettings = notificationSounds.currentSettings()
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                    contentPadding = innerPadding,
+                )
+                else -> MainTabContent(
+                    destination = selectedDestination,
+                    currentDevice = currentDevice,
+                    targetStatus = deviceUiState.statusText ?: if (currentDevice != null && !deviceUiState.connected) "目标尚未连接。" else null,
+                    codingRepository = codingRepository,
+                    officeRepository = officeRepository,
+                    codingWorkspaceListState = codingWorkspaceListState,
+                    officeSessionListState = officeSessionListState,
+                    profileListState = profileListState,
+                    canOperate = canOperate,
+                    codingRestoreFocusTarget = codingRestoreFocusTarget,
+                    officeRestoreFocusTarget = officeRestoreFocusTarget,
+                    restoreFocusTarget = mainRestoreFocusTarget,
+                    onFocusRestored = {
+                        mainRestoreFocusTarget = null
+                        codingRestoreFocusTarget = null
+                        officeRestoreFocusTarget = null
+                    },
+                    onOpenCodingWorkspace = { workspace: CodingWorkspace ->
+                        if (codingWorkspaceId != workspace.id) codingTransient.clearSessionCreateTitle()
+                        codingWorkspaceId = workspace.id
+                        codingWorkspaceTitle = workspace.name
+                        codingSessionCreateStatusText = null
+                        codingSessionCreateInProgress = false
+                        codingSessionCreateDialogVisible = false
+                        codingSessionListReloadToken = 0
+                        activeScreen = AppScreen.CodingSessions.name
+                    },
+                    onOfficeWorkspaceResolved = { workspace: CodingWorkspace? ->
+                        if (workspace != null && officeWorkspaceId != workspace.id) {
+                            officeTransient.clearSessionCreateTitle()
+                        }
+                        if (workspace != null) {
+                            officeWorkspaceId = workspace.id
+                            officeWorkspaceTitle = workspace.name
+                        }
+                    },
+                    onOpenOfficeSession = { session: CodingSession ->
+                        officeSessionId = session.id
+                        officeSessionTitle = session.title
+                        officeSessionCreateStatusText = null
+                        activeScreen = AppScreen.OfficeChat.name
+                    },
+                    officeSessionCreateStatusText = officeSessionCreateStatusText,
+                    officeSessionListReloadToken = officeSessionListReloadToken,
+                    foregroundRefreshToken = foregroundRefreshToken,
+                    pendingSessionIds = pendingSessionIds,
+                    onCloudAccountClick = { activeScreen = AppScreen.CloudAccount.name },
+                    onLocalSettingsClick = { activeScreen = AppScreen.LocalSettings.name },
+                    onAboutClick = { activeScreen = AppScreen.About.name },
+                    identifier = identifier,
+                    continueSession = currentDevice?.let { recentStore?.lastForTarget(it.hostId, "coding") },
+                    onContinue = ::openRecent,
+                    contentPadding = innerPadding,
                 )
             }
-        },
-    ) { innerPadding ->
-        when (activeScreen) {
-            AppScreen.DeviceManagement.name -> DeviceManagementPage(
-                snapshot = deviceSnapshot,
-                selectionState = deviceUiState,
-                listState = deviceManagementListState,
-                restoreFocusTarget = deviceRestoreFocusTarget,
-                onFocusRestored = { deviceRestoreFocusTarget = null },
-                onAddDevice = { activeScreen = AppScreen.AddDevice.name },
-                onOpenDevice = {
-                    detailDeviceId = it
-                    activeScreen = AppScreen.DeviceDetail.name
-                },
-                contentPadding = innerPadding,
-            )
-            AppScreen.AddDevice.name -> AddDevicePage(
-                onCancel = { goBack() },
-                onAddDevice = { binding: DeviceBinding ->
-                    val nextSnapshot = DeviceRegistry(deviceSnapshot).addBinding(binding, System.currentTimeMillis())
-                        .copy(currentDeviceId = deviceSnapshot.currentDeviceId)
-                    val deviceToConnect = deviceToAutoConnectAfterPairing(
-                        previous = deviceSnapshot,
-                        next = nextSnapshot,
-                        addedHostId = binding.hostId,
-                    )
-                    saveDeviceSnapshot(nextSnapshot)
-                    deviceRestoreFocusTarget = AppFocusTarget.deviceRow(binding.hostId)
-                    activeScreen = AppScreen.DeviceManagement.name
-                    deviceToConnect?.let(::selectDevice)
-                },
-                contentPadding = innerPadding,
-                retainedHolder = pairingTransient,
-            )
-            AppScreen.DeviceDetail.name -> {
-                val device = deviceSnapshot.devices.firstOrNull { it.id == detailDeviceId }
-                if (device == null) {
-                    DeviceManagementPage(
-                        snapshot = deviceSnapshot,
-                        selectionState = deviceUiState,
-                        listState = deviceManagementListState,
-                        restoreFocusTarget = deviceRestoreFocusTarget,
-                        onFocusRestored = { deviceRestoreFocusTarget = null },
-                        onAddDevice = { activeScreen = AppScreen.AddDevice.name },
-                        onOpenDevice = {
-                            detailDeviceId = it
-                            activeScreen = AppScreen.DeviceDetail.name
-                        },
-                        contentPadding = innerPadding,
-                    )
-                } else {
-                    DeviceDetailPage(
-                        device = device,
-                        current = device.id == deviceSnapshot.currentDeviceId,
-                        selectionState = deviceUiState,
-                        onConnect = { selectDevice(device) },
-                        onCancelSwitch = application::cancelDeviceSelection,
-                        onOpenSettings = {
-                            settingsOriginDeviceId = device.id
-                            activeScreen = AppScreen.WindowsSettings.name
-                        },
-                        restoreSettingsFocus = restoreDeviceSettingsFocus,
-                        onSettingsFocusRestored = { restoreDeviceSettingsFocus = false },
-                        onDelete = {
-                            try {
-                                val oldIds = deviceSnapshot.devices.map { it.id }
-                                val wasCurrent = device.id == deviceSnapshot.currentDeviceId
-                                val nextSnapshot = DeviceRegistry(deviceSnapshot).removeDevice(device.id)
-                                if (wasCurrent) { saveCurrentWorkspace(); application.deviceSelection.disconnect() }
-                                saveDeviceSnapshot(nextSnapshot)
-                                MobileDiagnostics.info(
-                                    "Devices",
-                                    "host_removed host=${MobileDiagnostics.shortId(device.hostId)} wasCurrent=$wasCurrent",
-                                )
-                                deviceRestoreFocusTarget = adjacentItemId(
-                                    oldIds = oldIds,
-                                    sourceId = device.id,
-                                    newIds = nextSnapshot.devices.map { it.id },
-                                )?.let(AppFocusTarget::deviceRow) ?: AppFocusTarget.DeviceAddButton
-                                activeScreen = AppScreen.DeviceManagement.name
-                            } catch (_: Exception) {
-                                application.deviceSelection.reportError(device.hostId, "无法移除设备，草稿和设备信息已保留，请重试。")
-                            }
-                        },
-                        contentPadding = innerPadding,
-                    )
-                }
-            }
-            AppScreen.UserCenter.name -> UserCenterPage(
-                deviceId = currentDevice?.id,
-                repository = userCenterRepository,
-                contentPadding = innerPadding,
-            )
-            AppScreen.CodingSessions.name -> {
-                val workspaceId = codingWorkspaceId
-                if (workspaceId == null) {
-                    activeScreen = AppScreen.Main.name
-                } else {
-                    CodingSessionListPage(
-                        workspaceId = workspaceId,
-                        workspaceTitle = codingWorkspaceTitle ?: workspaceId,
-                        repository = codingRepository,
-                        listState = codingSessionListState,
-                        restoreFocusTarget = codingRestoreFocusTarget,
-                        onFocusRestored = { codingRestoreFocusTarget = null },
-                        externalStatusText = codingSessionCreateStatusText,
-                        reloadToken = codingSessionListReloadToken,
-                        onCreateSession = { showCreateCodingSessionDialog() },
-                        onOpenSession = { session: CodingSession ->
-                            codingSessionId = session.id
-                            codingSessionTitle = session.title
-                            codingSessionCreateStatusText = null
-                            activeScreen = AppScreen.CodingChat.name
-                        },
-                        contentPadding = innerPadding,
-                    )
-                }
-            }
-            AppScreen.CodingChat.name -> {
-                val sessionId = codingSessionId
-                if (sessionId == null) {
-                    activeScreen = AppScreen.CodingSessions.name
-                } else {
-                    CodingMessageListPage(
-                        sessionId = sessionId,
-                        deviceId = currentDevice?.id,
-                        sessionTitle = codingSessionTitle ?: sessionId,
-                        workspaceId = codingWorkspaceId,
-                        repository = codingRepository,
-                        contentPadding = innerPadding,
-                        onMessagesChanged = { codingChatMessages = it },
-                        onSessionsChanged = { codingSessionListReloadToken += 1 },
-                        onOpenCreatedSession = { openCreatedCodingSession(it) },
-                        onMessageSent = notificationSounds::playMessageSent,
-                        foregroundRefreshToken = foregroundRefreshToken,
-                        retainedDraft = codingTransient,
-                    )
-                }
-            }
-            AppScreen.CodingSessionSettings.name -> {
-                val sessionId = codingSessionId
-                if (sessionId == null) {
-                    activeScreen = AppScreen.CodingSessions.name
-                } else {
-                    CodingSessionSettingsPage(
-                        sessionId = sessionId,
-                        sessionTitle = codingSessionTitle ?: sessionId,
-                        repository = codingRepository,
-                        onSaved = {
-                            activeScreen = AppScreen.CodingChat.name
-                        },
-                        contentPadding = innerPadding,
-                    )
-                }
-            }
-            AppScreen.OfficeChat.name -> {
-                val sessionId = officeSessionId
-                if (sessionId == null) {
-                    selectedRoute = MainTabDestination.Office.route
-                    activeScreen = AppScreen.Main.name
-                } else {
-                    CodingMessageListPage(
-                        sessionId = sessionId,
-                        deviceId = currentDevice?.id,
-                        sessionTitle = officeSessionTitle ?: sessionId,
-                        workspaceId = officeWorkspaceId,
-                        repository = officeRepository,
-                        contentPadding = innerPadding,
-                        onMessagesChanged = { officeChatMessages = it },
-                        onSessionsChanged = { officeSessionListReloadToken += 1 },
-                        onOpenCreatedSession = { openCreatedOfficeSession(it) },
-                        onMessageSent = notificationSounds::playMessageSent,
-                        foregroundRefreshToken = foregroundRefreshToken,
-                        retainedDraft = officeTransient,
-                    )
-                }
-            }
-            AppScreen.OfficeSessionSettings.name -> {
-                val sessionId = officeSessionId
-                if (sessionId == null) {
-                    selectedRoute = MainTabDestination.Office.route
-                    activeScreen = AppScreen.Main.name
-                } else {
-                    CodingSessionSettingsPage(
-                        sessionId = sessionId,
-                        sessionTitle = officeSessionTitle ?: sessionId,
-                        repository = officeRepository,
-                        onSaved = {
-                            activeScreen = AppScreen.OfficeChat.name
-                        },
-                        contentPadding = innerPadding,
-                    )
-                }
-            }
-            AppScreen.WindowsSettings.name -> WindowsSettingsRootPage(
-                deviceName = currentDevice?.displayName,
-                state = windowsSettingsState,
-                restoreFocusTarget = windowsSettingsRestoreFocusTarget,
-                onFocusRestored = { windowsSettingsRestoreFocusTarget = null },
-                onOpenDefaults = {
-                    activeScreen = AppScreen.WindowsDefaultsSettings.name
-                },
-                onOpenCustomApproval = {
-                    activeScreen = AppScreen.WindowsCustomApprovalSettings.name
-                },
-                onOpenOfficial = {
-                    activeScreen = AppScreen.WindowsOfficialSettings.name
-                },
-                onReload = { windowsSettingsController.load() },
-                contentPadding = innerPadding,
-            )
-            AppScreen.WindowsDefaultsSettings.name -> WindowsDefaultsSettingsPage(
-                state = windowsSettingsState,
-                controller = windowsSettingsController,
-                onSaved = {
-                    windowsSettingsRestoreFocusTarget = WindowsSettingsFocusTarget.Defaults
-                    activeScreen = AppScreen.WindowsSettings.name
-                },
-                contentPadding = innerPadding,
-            )
-            AppScreen.WindowsCustomApprovalSettings.name -> WindowsCustomApprovalSettingsPage(
-                state = windowsSettingsState,
-                controller = windowsSettingsController,
-                onSaved = {
-                    windowsSettingsRestoreFocusTarget = WindowsSettingsFocusTarget.CustomApproval
-                    activeScreen = AppScreen.WindowsSettings.name
-                },
-                contentPadding = innerPadding,
-            )
-            AppScreen.WindowsOfficialSettings.name -> WindowsOfficialSettingsPage(
-                state = windowsSettingsState,
-                controller = windowsSettingsController,
-                onSaved = {
-                    windowsSettingsRestoreFocusTarget = WindowsSettingsFocusTarget.Official
-                    activeScreen = AppScreen.WindowsSettings.name
-                },
-                contentPadding = innerPadding,
-            )
-            AppScreen.LocalSettings.name -> LocalSettingsPage(
-                themeMode = themeMode,
-                focusRequest = themeFocusRequest,
-                onFocusRestored = onThemeFocusRestored,
-                onThemeModeSelected = onThemeModeSelected,
-                notificationSoundSettings = notificationSoundSettings,
-                onNotificationSoundSettingChanged = { cue, enabled ->
-                    if (notificationSounds.updateSetting(cue, enabled)) {
-                        notificationSoundSettings = notificationSounds.currentSettings()
-                        true
-                    } else {
-                        false
-                    }
-                },
-                contentPadding = innerPadding,
-            )
-            else -> MainTabContent(
-                destination = selectedDestination,
-                currentDevice = currentDevice,
-                codingRepository = codingRepository,
-                officeRepository = officeRepository,
-                codingWorkspaceListState = codingWorkspaceListState,
-                officeSessionListState = officeSessionListState,
-                codingRestoreFocusTarget = codingRestoreFocusTarget,
-                officeRestoreFocusTarget = officeRestoreFocusTarget,
-                restoreFocusTarget = mainRestoreFocusTarget,
-                onFocusRestored = {
-                    mainRestoreFocusTarget = null
-                    codingRestoreFocusTarget = null
-                    officeRestoreFocusTarget = null
-                },
-                onOpenCodingWorkspace = { workspace: CodingWorkspace ->
-                    if (codingWorkspaceId != workspace.id) codingTransient.clearAll()
-                    codingWorkspaceId = workspace.id
-                    codingWorkspaceTitle = workspace.name
-                    codingSessionCreateStatusText = null
-                    codingSessionCreateInProgress = false
-                    codingSessionCreateDialogVisible = false
-                    codingSessionListReloadToken = 0
-                    activeScreen = AppScreen.CodingSessions.name
-                },
-                onOfficeWorkspaceResolved = { workspace: CodingWorkspace? ->
-                    if (workspace != null && officeWorkspaceId != workspace.id) {
-                        officeTransient.clearAll()
-                    }
-                    if (workspace != null) {
-                        officeWorkspaceId = workspace.id
-                        officeWorkspaceTitle = workspace.name
-                    }
-                },
-                onOpenOfficeSession = { session: CodingSession ->
-                    officeSessionId = session.id
-                    officeSessionTitle = session.title
-                    officeSessionCreateStatusText = null
-                    activeScreen = AppScreen.OfficeChat.name
-                },
-                onCreateOfficeSession = { showCreateOfficeSessionDialog() },
-                officeSessionCreateStatusText = officeSessionCreateStatusText,
-                officeSessionListReloadToken = officeSessionListReloadToken,
-                onDeviceManagementClick = { activeScreen = AppScreen.DeviceManagement.name },
-                onUserCenterClick = { activeScreen = AppScreen.UserCenter.name },
-                onWindowsSettingsClick = {
-                    settingsOriginDeviceId = null
-                    activeScreen = AppScreen.WindowsSettings.name
-                },
-                onLocalSettingsClick = {
-                    activeScreen = AppScreen.LocalSettings.name
-                },
-                updateState = updateState,
-                onCheckUpdatesClick = updateController::checkManually,
-                onShareDiagnosticsClick = {
-                    appScope.launch {
-                        diagnosticsShareStatus = "正在整理诊断日志…"
-                        try {
-                            val shareIntent = withContext(Dispatchers.IO) {
-                                MobileDiagnostics.prepareShareIntent(context)
-                            }
-                            context.startActivity(Intent.createChooser(shareIntent, "分享 MyCodex 诊断日志"))
-                            diagnosticsShareStatus = "已打开系统分享，请选择 QQ、微信或其他应用发送日志。"
-                        } catch (error: Exception) {
-                            MobileDiagnostics.warn("Diagnostics", "share_report_failed", error)
-                            diagnosticsShareStatus = "无法分享诊断日志，请稍后重试。"
-                        }
-                    }
-                },
-                diagnosticsShareStatus = diagnosticsShareStatus,
-                contentPadding = innerPadding,
-            )
         }
     }
 
     if (codingSessionCreateDialogVisible) {
-        AlertDialog(
+        TitledAlertDialog(
             onDismissRequest = {
                 if (!codingSessionCreateInProgress) {
                     codingSessionCreateDialogVisible = false
                     codingTransient.clearSessionCreateTitle()
                 }
             },
-            title = { Text("新建会话") },
+            title = "新建会话",
             text = {
                 OutlinedTextField(
                     value = codingTransient.sessionCreateTitle,
@@ -1442,7 +2133,7 @@ internal fun MyCodexApp(
                             createCodingSession(submittedTitle)
                         }
                     },
-                    enabled = !codingSessionCreateInProgress &&
+                    enabled = canOperate && !codingSessionCreateInProgress &&
                         codingTransient.sessionCreateTitle.isNotBlank(),
                 ) {
                     Text("确定")
@@ -1463,14 +2154,14 @@ internal fun MyCodexApp(
     }
 
     if (officeSessionCreateDialogVisible) {
-        AlertDialog(
+        TitledAlertDialog(
             onDismissRequest = {
                 if (!officeSessionCreateInProgress) {
                     officeSessionCreateDialogVisible = false
                     officeTransient.clearSessionCreateTitle()
                 }
             },
-            title = { Text("新建会话") },
+            title = "新建会话",
             text = {
                 OutlinedTextField(
                     value = officeTransient.sessionCreateTitle,
@@ -1490,7 +2181,7 @@ internal fun MyCodexApp(
                             createOfficeSession(submittedTitle)
                         }
                     },
-                    enabled = !officeSessionCreateInProgress &&
+                    enabled = canOperate && !officeSessionCreateInProgress &&
                         officeTransient.sessionCreateTitle.isNotBlank(),
                 ) {
                     Text("确定")
@@ -1512,14 +2203,14 @@ internal fun MyCodexApp(
 
     if (codingFullForkDialogVisible) {
         val titleValid = codingTransient.forkTitle.trim().isNotEmpty()
-        AlertDialog(
+        TitledAlertDialog(
             onDismissRequest = {
                 if (!codingThreadOperationInProgress) {
                     codingFullForkDialogVisible = false
                     codingTransient.forkTitle = ""
                 }
             },
-            title = { Text("完整分叉") },
+            title = "完整分叉",
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("将从当前完整会话历史创建分叉。")
@@ -1536,7 +2227,7 @@ internal fun MyCodexApp(
             confirmButton = {
                 TextButton(
                     onClick = { runFullFork(codingTransient.forkTitle) },
-                    enabled = !codingThreadOperationInProgress && titleValid,
+                    enabled = canOperate && !codingThreadOperationInProgress && titleValid,
                 ) {
                     Text("创建")
                 }
@@ -1556,18 +2247,18 @@ internal fun MyCodexApp(
     }
 
     if (codingCompactDialogVisible) {
-        AlertDialog(
+        TitledAlertDialog(
             onDismissRequest = {
                 if (!codingThreadOperationInProgress) {
                     codingCompactDialogVisible = false
                 }
             },
-            title = { Text("压缩上下文") },
+            title = "压缩上下文",
             text = { Text("将请求 Windows 端压缩当前会话上下文。") },
             confirmButton = {
                 TextButton(
                     onClick = { runCompactContext() },
-                    enabled = !codingThreadOperationInProgress,
+                    enabled = canOperate && !codingThreadOperationInProgress,
                 ) {
                     Text("压缩")
                 }
@@ -1603,27 +2294,16 @@ internal fun MyCodexApp(
         }
     }
 
-    RemoteApprovalDialog(
-        state = remoteApprovalState,
-        onDecision = { decision ->
-            remoteApprovalController?.respond(decision)
-        },
-    )
-
-    if (remoteApprovalState.activeRequest == null) {
-        RemotePlanExecutionDialog(
-            state = remotePlanExecutionState,
-            onAction = { action -> remotePlanExecutionController?.respond(action) },
-        )
-    }
-
-    if (remoteApprovalState.activeRequest == null && remotePlanExecutionState.activeRequest == null) {
-        RemoteToolInputDialog(
-            state = remoteToolInputState,
-            onAnswerChanged = { questionId, values -> remoteToolInputController?.updateAnswer(questionId, values) },
-            onSubmit = { remoteToolInputController?.submit() },
-            onCancel = { remoteToolInputController?.cancel() },
-        )
+    if (canOperate && currentRequest != null) {
+        val requestId = currentRequest.key.substringAfter('/')
+        val later = { selectedRequest = null }
+        when (currentRequest.key.substringBefore('/')) {
+            "approval" -> if (remoteApprovalState.activeRequest?.requestId == requestId) RemoteApprovalDialog(remoteApprovalState, { remoteApprovalController?.respond(it, requestId) }, later)
+            "plan" -> if (remotePlanExecutionState.activeRequest?.requestId == requestId) RemotePlanExecutionDialog(remotePlanExecutionState, { remotePlanExecutionController?.respond(it, requestId) }, later)
+            "input" -> if (remoteToolInputState.activeRequest?.requestId == requestId) RemoteToolInputDialog(remoteToolInputState,
+                { id, values -> remoteToolInputController?.updateAnswer(id, values, requestId) },
+                { remoteToolInputController?.submit(requestId) }, { remoteToolInputController?.cancel(requestId) }, later)
+        }
     }
 }
 
@@ -1632,6 +2312,13 @@ internal fun MyCodexTopBar(
     title: String,
     dynamicTitle: Boolean = false,
     onBack: (() -> Unit)? = null,
+    onMenu: (() -> Unit)? = null,
+    menuFocus: androidx.compose.ui.focus.FocusRequester? = null,
+    target: String? = null,
+    onTarget: (() -> Unit)? = null,
+    announceTitleWithTarget: Boolean = true,
+    ownsPageTitle: Boolean = true,
+    targetFocus: androidx.compose.ui.focus.FocusRequester? = null,
     actions: @Composable () -> Unit = {},
 ) {
     var showFullDynamicTitle by remember(title, dynamicTitle) { mutableStateOf(false) }
@@ -1639,7 +2326,8 @@ internal fun MyCodexTopBar(
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .testTag("app_top_bar"),
+            .testTag("app_top_bar")
+            .pageTitle(title.takeIf { ownsPageTitle }),
         color = MaterialTheme.colorScheme.surfaceContainerLowest,
     ) {
         Column {
@@ -1649,29 +2337,31 @@ internal fun MyCodexTopBar(
                     .heightIn(min = 64.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Box(
-                    modifier = Modifier.weight(1f),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    if (onBack != null) {
-                        TopBarTextAction(
-                            text = "返回",
-                            testTag = "app_top_bar_back",
-                            onClick = onBack,
-                        )
-                    }
-                }
-                Box(
-                    modifier = Modifier
-                        .weight(2f)
-                        .padding(horizontal = 4.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
+                if (onBack != null) TopBarIconAction(R.drawable.ic_arrow_back, "返回", onClick = onBack,
+                    modifier = Modifier.testTag("app_top_bar_back"))
+                else if (onMenu != null) TopBarIconAction(R.drawable.ic_menu, "打开工作导航", onClick = onMenu,
+                    modifier = (menuFocus?.let { Modifier.focusRequester(it) } ?: Modifier)
+                        .focusProperties { canFocus = true }.testTag(MenuButtonTag))
+                val focus = targetFocus?.let { Modifier.focusRequester(it) } ?: Modifier
+                val titleButton = if (onTarget != null) {
+                    // Focusable in touch mode too, so closing the target chooser can return focus here.
+                    focus.focusProperties { canFocus = true }.testTag(TargetButtonTag).clickable(onClickLabel = if (target == null) null else "切换目标", role = Role.Button, onClick = onTarget)
+                        .clearAndSetSemantics {
+                            if (ownsPageTitle && announceTitleWithTarget && target != null) heading()
+                            contentDescription = when {
+                                target == null -> "选择目标"
+                                announceTitleWithTarget -> "$title，$target"
+                                else -> "目标：$target"
+                            }
+                        }
+                } else Modifier
+                Column(Modifier.weight(1f).then(titleButton).padding(horizontal = 4.dp, vertical = 6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
                         text = title,
                         modifier = Modifier
                             .testTag("app_top_bar_title")
-                            .semantics { heading() },
+                            .semantics { if (ownsPageTitle) heading() },
                         color = MaterialTheme.colorScheme.onSurface,
                         style = MaterialTheme.typography.titleLarge,
                         textAlign = TextAlign.Center,
@@ -1687,9 +2377,24 @@ internal fun MyCodexTopBar(
                             }
                         },
                     )
+                    // The arrow is part of the text and joined to its last word, so it follows that word when a name wraps.
+                    if (onTarget != null) Text(
+                        text = buildAnnotatedString {
+                            append((target ?: "选择目标") + "\u2060")
+                            appendInlineContent(TargetArrowId, "▾")
+                        },
+                        inlineContent = mapOf(TargetArrowId to InlineTextContent(
+                            Placeholder(20.sp, 20.sp, PlaceholderVerticalAlign.TextCenter),
+                        ) {
+                            Icon(painterResource(R.drawable.ic_arrow_drop_down), contentDescription = null,
+                                modifier = Modifier.fillMaxSize(), tint = MaterialTheme.colorScheme.primary)
+                        }),
+                        textAlign = TextAlign.Center,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
                 }
                 Box(
-                    modifier = Modifier.weight(1f),
                     contentAlignment = Alignment.CenterEnd,
                 ) {
                     actions()
@@ -1697,6 +2402,15 @@ internal fun MyCodexTopBar(
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         }
+    }
+}
+
+private const val TargetArrowId = "target_arrow"
+
+@Composable
+private fun TopBarIconAction(iconRes: Int, label: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
+    IconButton(onClick = onClick, modifier = modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)) {
+        Icon(painterResource(iconRes), contentDescription = label, tint = MaterialTheme.colorScheme.primary)
     }
 }
 
@@ -1814,12 +2528,20 @@ private fun Modifier.navigationTabTag(destination: MainTabDestination): Modifier
     }
 }
 
+private const val CreatingSessionStatus = "正在新建会话。"
+private const val LocalDataNotice = "本机数据未清除"
+
+private fun windowTitle(title: String, subject: String?): String =
+    if (subject.isNullOrBlank()) title else "$title · $subject"
+
 internal enum class AppScreen {
+    CloudAccount,
+    Inbox,
+    About,
     Main,
-    DeviceManagement,
     AddDevice,
-    DeviceDetail,
     UserCenter,
+    ModelProviders,
     CodingSessions,
     CodingChat,
     CodingSessionSettings,
@@ -1833,20 +2555,15 @@ internal enum class AppScreen {
 }
 
 internal object AppFocusTarget {
-    const val ProfileDeviceManagement = "profile_device_management"
-    const val ProfileUserCenter = "profile_user_center"
-    const val ProfileWindowsSettings = "profile_windows_settings"
+    const val ProfileCloudAccount = "profile_cloud_account"
     const val ProfileLocalSettings = "profile_local_settings"
-    const val ProfileCheckUpdates = "profile_check_updates"
-    const val DeviceAddButton = "device_add_button"
+    const val ProfileAbout = "profile_about"
+    /** The ☰ button, after Back from a page opened in the work drawer. */
+    const val WorkMenu = "work_menu"
     const val CodingWorkspaceEmpty = "coding_workspace_empty"
     const val CodingSessionCreateButton = "coding_session_create_button"
     const val CodingWorkspacePrefix = "coding_workspace:"
     const val CodingSessionPrefix = "coding_session:"
-
-    fun deviceRow(deviceId: String): String {
-        return "device_row:$deviceId"
-    }
 
     fun codingWorkspace(workspaceId: String): String {
         return CodingWorkspacePrefix + workspaceId
@@ -1875,10 +2592,13 @@ internal fun adjacentItemId(
 private fun MainTabContent(
     destination: MainTabDestination,
     currentDevice: ManagedDevice?,
+    targetStatus: String?,
     codingRepository: CodingRemoteRepository,
     officeRepository: CodingRemoteRepository,
     codingWorkspaceListState: LazyListState,
     officeSessionListState: LazyListState,
+    profileListState: LazyListState,
+    canOperate: Boolean,
     codingRestoreFocusTarget: String?,
     officeRestoreFocusTarget: String?,
     restoreFocusTarget: String?,
@@ -1886,184 +2606,60 @@ private fun MainTabContent(
     onOpenCodingWorkspace: (CodingWorkspace) -> Unit,
     onOfficeWorkspaceResolved: (CodingWorkspace?) -> Unit,
     onOpenOfficeSession: (CodingSession) -> Unit,
-    onCreateOfficeSession: () -> Unit,
     officeSessionCreateStatusText: String? = null,
     officeSessionListReloadToken: Int = 0,
-    onDeviceManagementClick: () -> Unit,
-    onUserCenterClick: () -> Unit,
-    onWindowsSettingsClick: () -> Unit,
+    foregroundRefreshToken: Int = 0,
+    pendingSessionIds: Set<String> = emptySet(),
+    onCloudAccountClick: () -> Unit,
     onLocalSettingsClick: () -> Unit,
-    updateState: AndroidUpdateUiState,
-    onCheckUpdatesClick: () -> Unit,
-    onShareDiagnosticsClick: () -> Unit,
-    diagnosticsShareStatus: String?,
+    onAboutClick: () -> Unit,
+    identifier: String?, continueSession: RecentSession?,
+    onContinue: (RecentSession) -> Unit,
     contentPadding: PaddingValues,
 ) {
-    when (destination) {
-        MainTabDestination.Coding -> CodingWorkspaceListPage(
-            currentDevice = currentDevice,
-            repository = codingRepository,
-            listState = codingWorkspaceListState,
-            restoreFocusTarget = codingRestoreFocusTarget,
-            onFocusRestored = onFocusRestored,
-            onOpenWorkspace = onOpenCodingWorkspace,
-            contentPadding = contentPadding,
-        )
-        MainTabDestination.Office -> OfficeSessionRootPage(
-            currentDevice = currentDevice,
-            repository = officeRepository,
-            listState = officeSessionListState,
-            restoreFocusTarget = officeRestoreFocusTarget,
-            externalStatusText = officeSessionCreateStatusText,
-            reloadToken = officeSessionListReloadToken,
-            onWorkspaceResolved = onOfficeWorkspaceResolved,
-            onFocusRestored = onFocusRestored,
-            onOpenSession = onOpenOfficeSession,
-            onCreateSession = onCreateOfficeSession,
-            contentPadding = contentPadding,
-        )
-        MainTabDestination.Profile -> ProfilePage(
-            currentDevice = currentDevice,
-            restoreFocusTarget = restoreFocusTarget,
-            onFocusRestored = onFocusRestored,
-            onDeviceManagementClick = onDeviceManagementClick,
-            onUserCenterClick = onUserCenterClick,
-            onWindowsSettingsClick = onWindowsSettingsClick,
-            onLocalSettingsClick = onLocalSettingsClick,
-            updateState = updateState,
-            onCheckUpdatesClick = onCheckUpdatesClick,
-            onShareDiagnosticsClick = onShareDiagnosticsClick,
-            diagnosticsShareStatus = diagnosticsShareStatus,
-            contentPadding = contentPadding,
-        )
-    }
-}
-
-@Composable
-private fun ProfilePage(
-    currentDevice: ManagedDevice?,
-    restoreFocusTarget: String?,
-    onFocusRestored: () -> Unit,
-    onDeviceManagementClick: () -> Unit,
-    onUserCenterClick: () -> Unit,
-    onWindowsSettingsClick: () -> Unit,
-    onLocalSettingsClick: () -> Unit,
-    updateState: AndroidUpdateUiState,
-    onCheckUpdatesClick: () -> Unit,
-    onShareDiagnosticsClick: () -> Unit,
-    diagnosticsShareStatus: String?,
-    contentPadding: PaddingValues,
-) {
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(contentPadding),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
-    ) {
-        item {
-            StatusPanel(
-                title = currentDevice?.let { "当前设备" } ?: "尚未选择设备",
-                body = currentDevice?.displayName ?: "请先进入设备管理添加或选择一台 Windows 设备。",
+    Column(Modifier.fillMaxSize().padding(contentPadding)) {
+        if (destination != MainTabDestination.Profile) {
+            val hint = targetStatus ?: if (currentDevice == null) "点顶部的「选择目标」开始使用。" else null
+            if (hint != null) Text(hint, Modifier.padding(horizontal = 20.dp, vertical = 12.dp)
+                .semantics { liveRegion = LiveRegionMode.Polite })
+            if (currentDevice == null) return@Column
+        }
+        when (destination) {
+            MainTabDestination.Coding -> CodingWorkspaceListPage(
+                canOperate = canOperate,
+                currentDevice = currentDevice,
+                continueTitle = continueSession?.title,
+                onContinue = { continueSession?.let(onContinue) },
+                repository = codingRepository,
+                listState = codingWorkspaceListState,
+                restoreFocusTarget = codingRestoreFocusTarget,
+                onFocusRestored = onFocusRestored,
+                onOpenWorkspace = onOpenCodingWorkspace,
+                contentPadding = PaddingValues(0.dp),
             )
-            Spacer(Modifier.height(12.dp))
-        }
-
-        item {
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("profile_action_group"),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                shape = MaterialTheme.shapes.medium,
-            ) {
-                Column {
-                    ProfileActionRow(
-                        title = "设备管理",
-                        body = "管理已配对的 Windows 设备",
-                        testTag = "profile_device_management_row",
-                        restoreFocus = restoreFocusTarget == AppFocusTarget.ProfileDeviceManagement,
-                        onFocusRestored = onFocusRestored,
-                        onClick = onDeviceManagementClick,
-                    )
-                    HorizontalDivider(
-                        modifier = Modifier.padding(start = 16.dp),
-                        color = MaterialTheme.colorScheme.outlineVariant,
-                    )
-                    ProfileActionRow(
-                        title = "用户中心",
-                        body = if (currentDevice == null) {
-                            "请先选择 Windows 设备"
-                        } else {
-                            "查看当前 Windows 端 ChatGPT 账号的额度"
-                        },
-                        testTag = "profile_user_center_row",
-                        restoreFocus = restoreFocusTarget == AppFocusTarget.ProfileUserCenter,
-                        onFocusRestored = onFocusRestored,
-                        onClick = onUserCenterClick,
-                    )
-                    HorizontalDivider(
-                        modifier = Modifier.padding(start = 16.dp),
-                        color = MaterialTheme.colorScheme.outlineVariant,
-                    )
-                    ProfileActionRow(
-                        title = "当前设备设置",
-                        body = if (currentDevice == null) {
-                            "请先选择 Windows 设备"
-                        } else {
-                            "${currentDevice.displayName}：默认模型、权限和 Codex 高级设置"
-                        },
-                        testTag = "profile_windows_settings_row",
-                        restoreFocus = restoreFocusTarget == AppFocusTarget.ProfileWindowsSettings,
-                        onFocusRestored = onFocusRestored,
-                        onClick = onWindowsSettingsClick,
-                    )
-                    HorizontalDivider(
-                        modifier = Modifier.padding(start = 16.dp),
-                        color = MaterialTheme.colorScheme.outlineVariant,
-                    )
-                    ProfileActionRow(
-                        title = "本机设置",
-                        body = "管理手机端偏好和无障碍相关设置",
-                        testTag = "profile_local_settings_row",
-                        restoreFocus = restoreFocusTarget == AppFocusTarget.ProfileLocalSettings,
-                        onFocusRestored = onFocusRestored,
-                        onClick = onLocalSettingsClick,
-                    )
-                    HorizontalDivider(
-                        modifier = Modifier.padding(start = 16.dp),
-                        color = MaterialTheme.colorScheme.outlineVariant,
-                    )
-                    ProfileActionRow(
-                        title = "检查更新",
-                        body = "当前版本 ${updateState.installed.versionName}",
-                        testTag = "profile_check_updates_row",
-                        restoreFocus = restoreFocusTarget == AppFocusTarget.ProfileCheckUpdates,
-                        onFocusRestored = onFocusRestored,
-                        onClick = onCheckUpdatesClick,
-                    )
-                    HorizontalDivider(
-                        modifier = Modifier.padding(start = 16.dp),
-                        color = MaterialTheme.colorScheme.outlineVariant,
-                    )
-                    ProfileActionRow(
-                        title = "分享诊断日志",
-                        body = "整理最近的应用与远程连接日志，并通过系统分享发送",
-                        testTag = "profile_share_logs_row",
-                        onClick = onShareDiagnosticsClick,
-                    )
-                }
-            }
-        }
-        diagnosticsShareStatus?.let { message ->
-            item {
-                Text(
-                    text = message,
-                    modifier = Modifier
-                        .padding(top = 12.dp)
-                        .semantics { liveRegion = LiveRegionMode.Polite }
-                        .testTag("profile_share_logs_status"),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            MainTabDestination.Office -> OfficeSessionRootPage(
+                canOperate = canOperate,
+                currentDevice = currentDevice,
+                repository = officeRepository,
+                listState = officeSessionListState,
+                restoreFocusTarget = officeRestoreFocusTarget,
+                externalStatusText = officeSessionCreateStatusText,
+                reloadToken = officeSessionListReloadToken,
+                foregroundRefreshToken = foregroundRefreshToken,
+                pendingSessionIds = pendingSessionIds,
+                onWorkspaceResolved = onOfficeWorkspaceResolved,
+                onFocusRestored = onFocusRestored,
+                onOpenSession = onOpenOfficeSession,
+                contentPadding = PaddingValues(0.dp),
+            )
+            MainTabDestination.Profile -> LazyColumn(Modifier.fillMaxSize(), state = profileListState,
+                contentPadding = PaddingValues(16.dp)) {
+                item { AppSettingsGroupItem(first = true, last = false) { ProfileActionRow("MyCodex 账号", maskIdentifier(identifier), "profile_cloud_account",
+                    restoreFocusTarget == AppFocusTarget.ProfileCloudAccount, onFocusRestored, onCloudAccountClick) } }
+                item { AppSettingsGroupItem(first = false, last = false) { ProfileActionRow("设置", "", "profile_local_settings_row",
+                    restoreFocusTarget == AppFocusTarget.ProfileLocalSettings, onFocusRestored, onLocalSettingsClick) } }
+                item { AppSettingsGroupItem(first = false, last = true) { ProfileActionRow("关于与帮助", "", "profile_about_row",
+                    restoreFocusTarget == AppFocusTarget.ProfileAbout, onFocusRestored, onAboutClick) } }
             }
         }
     }
@@ -2087,39 +2683,6 @@ private fun ProfileActionRow(
         onClick = onClick,
         modifier = Modifier.fillMaxWidth(),
     )
-}
-
-@Composable
-private fun StatusPanel(
-    title: String,
-    body: String,
-) {
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("profile_device_card"),
-        shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.primaryContainer,
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Row(modifier = Modifier.fillMaxWidth()) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                )
-            }
-            Text(
-                text = body,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onPrimaryContainer,
-            )
-        }
-    }
 }
 
 private fun DeviceStoreSnapshot.currentDevice(): ManagedDevice? {

@@ -16,6 +16,7 @@ class MainActivityThemeFocusTest {
 
     @Test
     fun pendingGenerationSurvivesRepeatedRecreateUntilTargetConsumesExactlyOnce() {
+        composeRule.openMainTabs()
         val generation = 991_337L
         composeRule.onNodeWithTag("tab_profile").performClick()
         composeRule.onNodeWithTag("profile_local_settings_row").assertExists()

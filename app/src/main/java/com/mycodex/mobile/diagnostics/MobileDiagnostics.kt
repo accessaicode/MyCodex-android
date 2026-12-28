@@ -8,6 +8,7 @@ import android.os.Process
 import android.util.Log
 import androidx.core.content.FileProvider
 import java.io.File
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -72,7 +73,8 @@ object MobileDiagnostics {
         }
     }
 
-    fun shortId(value: String?): String = value?.trim()?.takeIf(String::isNotEmpty)?.take(10) ?: "-"
+    /** Request and device ids share fixed prefixes such as "android-request-"; their random tail tells them apart. */
+    fun shortId(value: String?): String = value?.trim()?.takeIf(String::isNotEmpty)?.takeLast(10) ?: "-"
 
     private fun withErrorType(message: String, error: Throwable?): String =
         if (error == null) message else "$message errorType=${error.javaClass.simpleName}"
@@ -91,7 +93,17 @@ internal class DiagnosticLogStore(
     private var segment = 0
     private var currentFile: File? = null
 
-    fun append(level: String, category: String, message: String) = synchronized(lock) {
+    fun append(level: String, category: String, message: String) {
+        try {
+            writeLine(level, category, message)
+        } catch (_: IOException) {
+            // Diagnostics are best effort, including when storage is full.
+        } catch (_: SecurityException) {
+            // The platform log still receives the event when file access is denied.
+        }
+    }
+
+    private fun writeLine(level: String, category: String, message: String) = synchronized(lock) {
         directory.mkdirs()
         var target = currentFile ?: createSessionFile().also { currentFile = it }
         if (target.length() >= maxFileBytes) {

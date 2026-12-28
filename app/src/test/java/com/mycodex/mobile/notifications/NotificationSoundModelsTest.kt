@@ -20,6 +20,14 @@ class NotificationSoundModelsTest {
     }
 
     @Test
+    fun disablingEachSoundLeavesTheOtherCuesEnabled() {
+        for (muted in NotificationSoundCue.entries) {
+            val settings = NotificationSoundSettings().withCueEnabled(muted, false)
+            for (cue in NotificationSoundCue.entries) assertEquals(cue != muted, settings.enabled(cue))
+        }
+    }
+
+    @Test
     fun completionUsesDedicatedSubAgentCue() {
         val event = event(
             eventType = "coding.message.completed",

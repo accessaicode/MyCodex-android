@@ -15,6 +15,9 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -56,7 +59,9 @@ class AccessibleNativeControlsThemeTest {
             "同时删除本地历史记录",
             useUnmergedTree = true,
         ).assertCountEquals(1)
+        fun state(text: String) = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, text)
         composeRule.onNodeWithContentDescription("同时删除本地历史记录")
+            .assert(state("未选中"))
             .assertHasClickAction()
             .performClick()
         composeRule.runOnIdle {
@@ -64,6 +69,7 @@ class AccessibleNativeControlsThemeTest {
             enabled = false
         }
         composeRule.onNodeWithContentDescription("同时删除本地历史记录")
+            .assert(state("已选中"))
             .assertIsNotEnabled()
             .performClick()
         composeRule.runOnIdle {
@@ -228,7 +234,8 @@ class AccessibleNativeControlsThemeTest {
             assertEquals(0, longClicks)
             assertEquals(1, customActions)
             assertEquals(2, imeSends)
-            assertEquals(0, textChanges)
+            assertEquals(1, textChanges)
+            assertTrue(text.contains('\n'))
             assertEquals(3, focusRestores)
         }
     }

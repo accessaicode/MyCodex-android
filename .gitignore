@@ -21,6 +21,7 @@ local.properties
 keystore.properties
 secrets.properties
 app/signing/
+/signing/
 signing.7z
 
 # Generated artifacts

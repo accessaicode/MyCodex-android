@@ -1,5 +1,6 @@
 package com.mycodex.mobile.coding
 
+import com.mycodex.mobile.relay.interactionRequestId
 import com.mycodex.mobile.relay.RemoteEventPayload
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -23,11 +24,27 @@ class RemoteApprovalController(
     private val responder: suspend (String, RemoteApprovalDecision) -> RemoteApprovalResponseResult,
 ) {
     private val queue = ArrayDeque<RemoteApprovalRequest>()
+    private val pending = MutableStateFlow<List<RemoteApprovalRequest>>(emptyList())
+    val requests = pending.asStateFlow()
+    private fun publishRequests() { pending.value = listOfNotNull(mutableState.value.activeRequest) + queue }
     private val seenRequestIds = LinkedHashSet<String>()
     private val mutableState = MutableStateFlow(RemoteApprovalUiState())
     private var eventJob: Job? = null
 
     val state: StateFlow<RemoteApprovalUiState> = mutableState.asStateFlow()
+
+    fun select(requestId: String): Boolean {
+        val state = mutableState.value
+        val current = state.activeRequest ?: return false
+        if (current.requestId == requestId) return true
+        if (state.submitting) return false
+        val chosen = queue.firstOrNull { it.requestId == requestId } ?: return false
+        queue.remove(chosen)
+        queue.addFirst(current)
+        mutableState.value = RemoteApprovalUiState(activeRequest = chosen)
+        publishRequests()
+        return true
+    }
 
     fun start() {
         if (eventJob != null) {
@@ -45,6 +62,7 @@ class RemoteApprovalController(
         eventJob?.cancel()
         eventJob = null
         queue.clear()
+        pending.value = emptyList()
         seenRequestIds.clear()
         mutableState.value = RemoteApprovalUiState()
     }
@@ -57,19 +75,21 @@ class RemoteApprovalController(
         previouslyKnown.filterNot { it in pending }.forEach(::completeRequest)
     }
 
-    fun respond(decision: RemoteApprovalDecision) {
+    fun respond(decision: RemoteApprovalDecision, requestId: String? = mutableState.value.activeRequest?.requestId) {
         val request = mutableState.value.activeRequest ?: return
+        if (requestId != request.requestId) return
         if (mutableState.value.submitting) {
             return
         }
 
+        mutableState.value = mutableState.value.copy(
+            submitting = true,
+            statusText = "正在提交审批。",
+            errorCode = null,
+        )
         scope.launch {
-            mutableState.value = mutableState.value.copy(
-                submitting = true,
-                statusText = "正在提交审批。",
-                errorCode = null,
-            )
             val result = responder(request.requestId, decision)
+            if (mutableState.value.activeRequest !== request) return@launch
             if (result.state == RemoteApprovalResponseState.Completed && result.completed) {
                 completeRequest(request.requestId)
                 return@launch
@@ -83,7 +103,7 @@ class RemoteApprovalController(
 
             mutableState.value = mutableState.value.copy(
                 submitting = false,
-                statusText = "提交失败：$errorCode",
+                statusText = "提交失败：${remoteWriteErrorText(errorCode)}",
                 errorCode = errorCode,
             )
         }
@@ -91,8 +111,8 @@ class RemoteApprovalController(
 
     private fun handleEvent(event: RemoteEventPayload) {
         when (event.eventType) {
-            "approval.requested" -> enqueue(event.payload.toRemoteApprovalRequest())
-            "approval.completed" -> completeRequest(event.payload.optString("requestId").ifBlank { event.requestId.orEmpty() })
+            "approval.requested" -> enqueue(event.payload.toRemoteApprovalRequest().copy(requestId = event.interactionRequestId()))
+            "approval.completed" -> completeRequest(event.interactionRequestId())
         }
     }
 
@@ -103,22 +123,24 @@ class RemoteApprovalController(
 
         if (mutableState.value.activeRequest == null) {
             mutableState.value = RemoteApprovalUiState(activeRequest = request)
+            publishRequests()
             return
         }
 
         queue.addLast(request)
+        publishRequests()
     }
 
     private fun completeRequest(requestId: String) {
-        if (requestId.isNotBlank()) {
-            seenRequestIds.remove(requestId)
-            queue.removeAll { it.requestId == requestId }
-        }
+        if (requestId.isBlank()) return
+        seenRequestIds.remove(requestId)
+        queue.removeAll { it.requestId == requestId }
 
         val active = mutableState.value.activeRequest
-        if (active != null && (requestId.isBlank() || active.requestId == requestId)) {
+        if (active?.requestId == requestId) {
             val next = queue.removeFirstOrNull()
             mutableState.value = RemoteApprovalUiState(activeRequest = next)
         }
+        publishRequests()
     }
 }

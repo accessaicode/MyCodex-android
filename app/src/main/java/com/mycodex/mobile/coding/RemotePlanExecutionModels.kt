@@ -9,6 +9,7 @@ data class RemotePlanExecutionRequest(
     val questionText: String,
     val planText: String,
     val actions: List<RemotePlanExecutionActionOption>,
+    val sessionId: String? = null,
 )
 
 data class RemotePlanExecutionActionOption(
@@ -45,14 +46,14 @@ fun JSONObject.toRemotePlanExecutionRequest(): RemotePlanExecutionRequest {
                 add(
                     RemotePlanExecutionActionOption(
                         action = action,
-                        label = item.optString("label").ifBlank { action.defaultLabel() },
+                        label = item.optionalString("label") ?: action.defaultLabel(),
                         enabled = item.optBoolean("enabled", true),
                     ),
                 )
             }
         }
     }.ifEmpty {
-        listOf(
+        if (has("actions")) emptyList() else listOf(
             RemotePlanExecutionActionOption(RemotePlanExecutionAction.Execute, "执行计划", true),
             RemotePlanExecutionActionOption(RemotePlanExecutionAction.Continue, "继续讨论", true),
         )
@@ -60,10 +61,11 @@ fun JSONObject.toRemotePlanExecutionRequest(): RemotePlanExecutionRequest {
 
     return RemotePlanExecutionRequest(
         requestId = optString("requestId").trim(),
-        threadId = remotePlanOptionalString("threadId"),
-        title = optString("title").ifBlank { "计划已生成" },
-        questionText = optString("questionText").ifBlank { "是否执行计划？" },
-        planText = optString("planText"),
+        threadId = optionalString("threadId"),
+        sessionId = optionalString("sessionId"),
+        title = optionalString("title") ?: "计划已生成",
+        questionText = optionalString("questionText") ?: "是否执行计划？",
+        planText = optionalString("planText").orEmpty(),
         actions = actions,
     )
 }
@@ -81,12 +83,4 @@ private fun RemotePlanExecutionAction.defaultLabel(): String {
         RemotePlanExecutionAction.Execute -> "执行计划"
         RemotePlanExecutionAction.Continue -> "继续讨论"
     }
-}
-
-private fun JSONObject.remotePlanOptionalString(key: String): String? {
-    if (!has(key) || isNull(key)) {
-        return null
-    }
-
-    return optString(key).takeUnless { it.isBlank() || it.equals("null", ignoreCase = true) }
 }

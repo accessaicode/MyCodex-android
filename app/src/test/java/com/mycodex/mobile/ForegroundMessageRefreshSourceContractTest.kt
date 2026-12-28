@@ -14,9 +14,10 @@ class ForegroundMessageRefreshSourceContractTest {
         assertTrue(appSource.contains("LifecycleEventEffect(Lifecycle.Event.ON_RESUME)"))
         assertTrue(appSource.contains("reconnectForForegroundEvents()"))
         assertTrue(
-            Regex("""LaunchedEffect\(foregroundRefreshToken\)\s*\{[\s\S]{0,300}controller\.reload\(\)""")
+            Regex("""LaunchedEffect\(controller, canOperate, foregroundRefreshToken\)\s*\{[\s\S]{0,300}controller\.reload\(\)""")
                 .containsMatchIn(screensSource),
         )
+        assertTrue(screensSource.contains("if (!canOperate) return@LaunchedEffect"))
         assertTrue(relaySource.contains("suspend fun reconnectForForegroundEvents()"))
         assertTrue(relaySource.contains("Remote websocket replaced"))
     }

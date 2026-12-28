@@ -13,6 +13,64 @@ import org.junit.Test
 
 class CodingRemoteRepositoryTest {
     @Test
+    fun latestAssistantFallsBackToHistoryOnlyAtTheTail() = runTest {
+        val body = JSONObject().put("messages", JSONArray()
+            .put(JSONObject().put("id", "a").put("role", "assistant"))
+            .put(JSONObject().put("id", "u").put("role", "user")))
+        val repo = CodingRemoteRepository(FakeRemoteCommandGateway(
+            RemoteEventPayload("r", null, "coding.messages.list.result", body)))
+        assertEquals("a", repo.loadMessagePage("s").latestAssistantMessageId)
+        body.put("hasNewer", true)
+        assertNull(repo.loadMessagePage("s").latestAssistantMessageId)
+        body.put("latestAssistantMessageId", "latest")
+        assertEquals("latest", repo.loadMessagePage("s").latestAssistantMessageId)
+    }
+
+    @Test
+    fun unfinishedMessageContentRequiresANewCursor() = runTest {
+        val content = JSONObject().put("text", "same chunk")
+        val repository = CodingRemoteRepository(object : RemoteCommandGateway {
+            override suspend fun sendCommand(command: RemoteCommandPayload): RemoteEventPayload {
+                return if (command.commandType == "host.capabilities.get") {
+                    RemoteEventPayload("r", null, "host.capabilities.result",
+                        JSONObject().put("capabilities", JSONArray().put("conversation.messages.pagination.v1").put("conversation.message.contentChunks.v1")))
+                } else RemoteEventPayload("r", null, "coding.message.content.result", content)
+            }
+        })
+        assertEquals("invalid_cursor", repository.readMessageContent("s", "m", "v", null).errorCode)
+        content.put("nextCursor", "same")
+        assertEquals("invalid_cursor", repository.readMessageContent("s", "m", "v", "same").errorCode)
+        content.put("complete", true)
+        assertEquals(CodingLoadState.Loaded, repository.readMessageContent("s", "m", "v", "same").state)
+    }
+
+    @Test
+    fun responsesPreserveLiteralMessageTextAndRejectMissingListsInBothModes() = runTest {
+        for (mode in CodingRemoteMode.entries) {
+            var kind = "messages.list.result"
+            var body = JSONObject()
+            val repo = CodingRemoteRepository(object : RemoteCommandGateway {
+                override suspend fun sendCommand(command: RemoteCommandPayload) =
+                    if (command.commandType == "host.capabilities.get") RemoteEventPayload("r", null, "host.capabilities.result",
+                        JSONObject().put("capabilities", JSONArray().put("conversation.messages.pagination.v1").put("conversation.message.contentChunks.v1")))
+                    else RemoteEventPayload("r", null, mode.event(kind), body)
+            }, mode = mode)
+            assertEquals(CodingLoadState.Error, repo.loadMessages("s").state)
+            assertEquals(CodingLoadState.Error, repo.loadSessions("w").state)
+            for (text in listOf("null", "NULL", "\r\n\t ", "")) {
+                kind = "messages.list.result"
+                body = JSONObject().put("messages", JSONArray().put(JSONObject().put("id", "m").put("content", text)))
+                assertEquals(text, repo.loadMessages("s").items.single().content)
+                kind = "message.content.result"
+                body = JSONObject().put("text", text).put("complete", true)
+                assertEquals(text, repo.readMessageContent("s", "m", null, null).text)
+            }
+            body.put("text", JSONObject.NULL)
+            assertEquals(CodingLoadState.Error, repo.readMessageContent("s", "m", null, null).state)
+        }
+    }
+
+    @Test
     fun workspaceVerificationRejectsWrongResponseFamilyAndMissingOrMalformedArrayInBothModes() = runTest {
         for (mode in CodingRemoteMode.entries) {
             val otherMode = CodingRemoteMode.entries.first { it != mode }
@@ -391,14 +449,16 @@ class CodingRemoteRepositoryTest {
             ),
         )
 
-        val result = CodingRemoteRepository(gateway).sendMessage("session_a", "  继续推进  ")
+        val operation = "v2.1780000000.0123456789abcdef0123456789abcdef"
+        val result = CodingRemoteRepository(gateway).sendMessage("session_a", "  继续推进  ", operationId = operation)
 
         assertEquals(CodingSendState.Accepted, result.state)
         assertEquals("queue", result.dispatchMode)
         assertEquals("coding.message.send", gateway.lastCommand!!.commandType)
         assertEquals("session_a", gateway.lastCommand!!.payload.getString("sessionId"))
         assertEquals("继续推进", gateway.lastCommand!!.payload.getString("text"))
-        assert(gateway.lastCommand!!.operationId!!.startsWith("android-operation-"))
+        // The draft submission's operation goes out as is.
+        assertEquals(operation, gateway.lastCommand!!.operationId)
     }
 
     @Test

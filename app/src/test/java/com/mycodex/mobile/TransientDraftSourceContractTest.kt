@@ -10,7 +10,6 @@ class TransientDraftSourceContractTest {
     fun sensitiveDraftHoldersDoNotUseSavedStateOrPersistentStores() {
         val files = listOf(
             "src/main/java/com/mycodex/mobile/coding/CodingDraftViewModel.kt",
-            "src/main/java/com/mycodex/mobile/devices/PairingPageViewModel.kt",
             "src/main/java/com/mycodex/mobile/settings/WindowsSettingsViewModel.kt",
         )
         files.forEach { path ->
@@ -32,32 +31,22 @@ class TransientDraftSourceContractTest {
         val coding = readProjectFile(
             "src/main/java/com/mycodex/mobile/coding/CodingDraftViewModel.kt",
         )
-        val pairing = readProjectFile(
-            "src/main/java/com/mycodex/mobile/devices/PairingPageViewModel.kt",
-        )
         val windows = readProjectFile(
             "src/main/java/com/mycodex/mobile/settings/WindowsSettingsViewModel.kt",
         )
         assertTrue(coding.contains(": ViewModel()"))
-        assertTrue(pairing.contains(": ViewModel()"))
         assertTrue(windows.contains(": ViewModel()"))
         assertTrue(coding.contains("mutableStateOf(\"\")"))
-        assertTrue(pairing.contains("var pairingUri by mutableStateOf(\"\")"))
     }
 
     @Test
-    fun sensitivePairingAndSettingsStillHaveAnExplicitTransientClearBoundary() {
+    fun loginCodeIsClearedAfterUseAndWindowsSettingsRemainTransient() {
         val app = readProjectFile("src/main/java/com/mycodex/mobile/MyCodexApp.kt")
-        val pairing = readProjectFile(
-            "src/main/java/com/mycodex/mobile/devices/PairingPageViewModel.kt",
-        )
-        val windows = readProjectFile(
-            "src/main/java/com/mycodex/mobile/settings/WindowsSettingsViewModel.kt",
-        )
-        assertTrue(app.contains("pairingTransient.clearTransientState()"))
+        val login = readProjectFile("src/main/java/com/mycodex/mobile/cloud/CloudAccountPage.kt")
+        val windows = readProjectFile("src/main/java/com/mycodex/mobile/settings/WindowsSettingsViewModel.kt")
+        assertTrue(login.contains("var code by remember(accountId) {"))
+        assertTrue(login.substringAfter("fun changePage").substringBefore("BackHandler").contains("code = \"\""))
         assertTrue(app.contains("windowsSettingsViewModel.clearTransientState()"))
-        assertTrue(pairing.contains("fun clearTransientState()"))
-        assertTrue(pairing.contains("controller.clearLocalState()"))
         assertTrue(windows.contains("fun clearTransientState()"))
     }
 

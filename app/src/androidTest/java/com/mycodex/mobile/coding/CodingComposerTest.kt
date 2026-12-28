@@ -2,6 +2,8 @@ package com.mycodex.mobile.coding
 
 import com.mycodex.mobile.NativeControlsTestActivity
 import android.widget.EditText
+import android.widget.Button
+import android.view.accessibility.AccessibilityNodeInfo
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -19,6 +21,7 @@ import org.junit.Test
 class CodingComposerTest {
     @get:Rule
     val composeRule = createAndroidComposeRule<NativeControlsTestActivity>()
+
 
     @Test
     fun sendButtonEnablesOnlyWhenDraftHasTextAndSubmitsTrimmedText() {
@@ -38,7 +41,11 @@ class CodingComposerTest {
             }
         }
 
-        composeRule.onNodeWithTag("coding_composer_send").assertIsNotEnabled()
+        composeRule.runOnIdle {
+            assertEquals("发送", sendButton().text.toString())
+            assertEquals("发送", sendButton().contentDescription.toString())
+            assertEquals(false, sendButton().isEnabled)
+        }
 
         composeRule.runOnIdle {
             composeRule.activity.window.decorView
@@ -46,8 +53,10 @@ class CodingComposerTest {
                 .setText("继续推进")
         }
 
-        composeRule.onNodeWithTag("coding_composer_send").assertIsEnabled()
-        composeRule.onNodeWithTag("coding_composer_send").performClick()
+        composeRule.runOnIdle {
+            assertEquals(true, sendButton().isEnabled)
+            sendButton().performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null)
+        }
 
         assertEquals("继续推进", submittedText)
     }
@@ -77,6 +86,10 @@ class CodingComposerTest {
         }
 
         composeRule.runOnIdle {
+            assertEquals("发送中", sendButton().text.toString())
+            assertEquals("发送中", sendButton().contentDescription.toString())
+            assertEquals(false, sendButton().isEnabled)
+            assertEquals(false, sendButton().isClickable)
             assertEquals(
                 false,
                 composeRule.activity.window.decorView
@@ -86,6 +99,30 @@ class CodingComposerTest {
         }
         composeRule.onNodeWithTag("coding_composer_attachment").assertIsNotEnabled()
         composeRule.onNodeWithContentDescription("移除技能 测试技能").assertIsNotEnabled()
+    }
+
+    @Test
+    fun disconnectedEditorKeepsDraftAndDisablesRemoteControls() {
+        var connected by mutableStateOf(false)
+        composeRule.setContent {
+            CodingComposer(
+                state = CodingComposerState(text = "草稿", generating = true, connected = connected),
+                onTextChange = {}, onSend = { _, _ -> }, onStop = {},
+                onAttachmentClick = {}, onRemoveAttachment = {},
+            )
+        }
+        composeRule.onNodeWithTag("coding_composer_attachment").assertIsNotEnabled()
+        composeRule.runOnIdle { assertEquals(false, sendButton().isEnabled) }
+        composeRule.onNodeWithTag("coding_composer_stop").assertIsNotEnabled()
+        composeRule.runOnIdle {
+            val input = composeRule.activity.window.decorView.findViewWithTag<EditText>("coding_composer_input")
+            assertEquals(true, input.isEnabled)
+            assertEquals("草稿", input.text.toString())
+            connected = true
+        }
+        composeRule.runOnIdle { assertEquals(true, sendButton().isEnabled) }
+        composeRule.onNodeWithTag("coding_composer_attachment").assertIsEnabled()
+        composeRule.onNodeWithTag("coding_composer_stop").assertIsEnabled()
     }
 
     @Test
@@ -106,11 +143,15 @@ class CodingComposerTest {
             }
         }
 
-        composeRule.onNodeWithTag("coding_composer_send").assertIsEnabled().performClick()
+        composeRule.runOnIdle {
+            assertEquals(true, sendButton().isEnabled)
+            sendButton().performAccessibilityAction(AccessibilityNodeInfo.ACTION_CLICK, null)
+        }
         composeRule.onNodeWithTag("coding_composer_stop").assertIsEnabled().performClick()
 
         assertEquals(1, sendCount)
         assertEquals(1, stopCount)
     }
 
+    private fun sendButton(): Button = composeRule.activity.window.decorView.findViewWithTag("coding_composer_send")
 }

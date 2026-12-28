@@ -52,6 +52,12 @@ internal data class UpdatePackageIdentity(
     val sha256: String,
 )
 
+/** An explicit "立即更新" request whose installer hand-off waits for the app to return to the foreground. */
+internal data class UpdateHandoffRequest(
+    val identity: UpdatePackageIdentity,
+    val requestedAt: Long,
+)
+
 internal enum class UpdateCheckOrigin { Automatic, Manual }
 
 internal enum class AndroidUpdatePhase {
@@ -80,7 +86,19 @@ internal data class AndroidUpdateUiState(
     val manifest: AndroidUpdateManifest? = null,
     val updatePromptVisible: Boolean = false,
     val toastMessage: UpdateToastMessage? = null,
-)
+    val lastResult: String? = null,
+) {
+    val statusText: String get() = when (phase) {
+        AndroidUpdatePhase.CheckingAutomatic, AndroidUpdatePhase.CheckingManual -> "正在检查更新"
+        AndroidUpdatePhase.Downloading -> "正在下载更新"
+        AndroidUpdatePhase.Verifying -> "正在校验安装包"
+        AndroidUpdatePhase.InstallAuthorizationRequired -> "等待安装授权"
+        AndroidUpdatePhase.PreparingInstallationHandoff, AndroidUpdatePhase.AwaitingInstaller -> "等待系统安装"
+        AndroidUpdatePhase.ReadyToInstall -> lastResult ?: "安装包已就绪"
+        AndroidUpdatePhase.UpdateAvailable -> lastResult ?: "发现新版本 ${manifest?.app?.versionName.orEmpty()}"
+        else -> lastResult ?: "当前版本 ${installed.versionName}"
+    }
+}
 
 internal sealed interface ManifestCheckResult {
     data class Available(val manifest: AndroidUpdateManifest) : ManifestCheckResult

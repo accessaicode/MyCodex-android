@@ -30,14 +30,14 @@ class SecureRelayChannelInstrumentedTest {
         assertTrue(channel.start())
         val client = SecureRelayFrames.parse(sent.single()) as SecureRelayFrame.Hello
         val nonce = ByteArray(32) { 9 }
-        val hello = SessionHello(1, SecureRelayFrames.ServerHello, client.hello.sessionId, binding.tenantId, binding.hostId, binding.deviceId, SecureRelayFrames.WindowsToMobile, 1, 1, SecureRemoteCrypto.encodeP256PublicKey(hostEphemeral.public), nonce, 2)
+        val hello = SessionHello(SecureRelayFrames.Version, SecureRelayFrames.ServerHello, client.hello.sessionId, binding.tenantId, binding.hostId, binding.deviceId, SecureRelayFrames.HostToController, 1, 1, SecureRemoteCrypto.encodeP256PublicKey(hostEphemeral.public), nonce, 2)
         val serverTranscript = SecureRemoteTranscript.serverHello(SecureRemoteTranscript.sessionHello(client.hello), client.signature, hello)
         val signature = SecureRemoteCrypto.signRawEcdsa(hostSigning.private, serverTranscript)
         channel.receive(SecureRelayFrames.serializeHello(hello, signature))
         val complete = SecureRemoteTranscript.sessionComplete(serverTranscript, signature)
         val master = SecureRemoteCrypto.hkdfSha256(SecureRemoteCrypto.deriveAgreement(hostEphemeral.private, client.hello.ephemeralPublicKey), SecureRemoteCrypto.sha256(client.hello.nonce + nonce), complete, 32)
         val confirmationKey = SecureRemoteCrypto.hkdfSha256(master, byteArrayOf(), "session confirmation".toByteArray(), 32)
-        channel.receive(SecureRelayFrames.serializeConfirmation(client.hello.sessionId, binding.tenantId, binding.hostId, binding.deviceId, SecureRelayFrames.WindowsToMobile, SecureRelayFrames.Windows, SecureRemoteCrypto.hmacSha256(confirmationKey, SecureRemoteTranscript.sessionConfirmation(complete, SecureRelayFrames.Windows))))
+        channel.receive(SecureRelayFrames.serializeConfirmation(client.hello.sessionId, binding.tenantId, binding.hostId, binding.deviceId, SecureRelayFrames.HostToController, SecureRelayFrames.Host, SecureRemoteCrypto.hmacSha256(confirmationKey, SecureRemoteTranscript.sessionConfirmation(complete, SecureRelayFrames.Host, SecureRelayFrames.Version))))
         assertEquals(SecureRelayChannel.State.Established, channel.currentState())
 
         assertEquals(aliasesBefore, aliases())

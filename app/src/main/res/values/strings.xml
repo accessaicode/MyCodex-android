@@ -1,3 +1,6 @@
-<resources>
-    <string name="app_name">MyCodex</string>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <string name="app_name" translatable="false">MyCodex</string>
+    <string name="work_navigation" translatable="false">工作导航</string>
+    <!-- ModalNavigationDrawer uses this Compose UI resource as its platform pane title. -->
+    <string name="navigation_menu" tools:override="true">@string/work_navigation</string>
 </resources>

@@ -21,6 +21,65 @@ class AndroidUpdateReleaseToolsContractTest {
         assertFalse(gradle.contains("myCodexUpdateChannel"))
         assertFalse(gradle.contains("updates-android-test"))
         assertFalse(gradle.contains("versionCode = 1"))
+        assertFalse("debug builds must not have a second update URL property", gradle.contains("mycodexDevUpdateUrl"))
+        assertTrue(gradle.contains("resValue(\"string\", \"update_manifest_url\", \"\")"))
+    }
+
+    @Test
+    fun releaseBuildsRequireTheProductionCloudOriginUnlessExplicitlyOverridden() {
+        val gradle = File(root(), "app/build.gradle.kts").readText()
+        assertTrue(gradle.contains("val productionCloudApiOrigin = \"https://api.mycodex.zdyi.net\""))
+        assertTrue(gradle.contains("providers.gradleProperty(\"mycodexAllowNonProductionApiOrigin\")"))
+        assertTrue(gradle.contains("resValue(\"string\", \"cloud_api_origin\", releaseCloudApiOrigin)"))
+        assertTrue(gradle.contains("tasks.named { it == \"preReleaseBuild\" }.configureEach { dependsOn(verifyReleaseCloudApiOrigin) }"))
+        assertTrue(gradle.contains("throw GradleException("))
+
+        val generator = File(root(), "tools/update/New-MyCodexAndroidUpdateManifest.ps1").readText()
+        assertTrue(generator.contains("\$productionCloudOrigin = \"https://api.mycodex.zdyi.net\""))
+        assertTrue(generator.contains("[switch]\$AllowNonProductionCloudOrigin"))
+        assertTrue(generator.contains("if (-not \$AllowNonProductionCloudOrigin)"))
+        val publisher = File(root(), "tools/gitcode/Publish-GitCodeAndroidRelease.ps1").readText()
+        assertTrue(publisher.contains("-PmycodexAllowNonProductionApiOrigin=true"))
+        assertTrue(publisher.contains("-AllowNonProductionCloudOrigin:\$AllowNonProductionCloudOrigin"))
+    }
+
+    @Test
+    fun stableReleasesRequireTheExpectedSigningCertificate() {
+        val generator = File(root(), "tools/update/New-MyCodexAndroidUpdateManifest.ps1").readText()
+        assertTrue(generator.contains("[string]\$ExpectedCertificateSha256"))
+        assertTrue(generator.contains("\$env:MYCODEX_ANDROID_RELEASE_CERT_SHA256"))
+        // The registered official certificate is pinned; a supplied value can only confirm it, never replace it.
+        val official = "\$officialCertificateSha256 = \"a676faf63c3216406bab7727cbb82a6cd1e72b247496c99e5d2ad31623fff855\""
+        assertTrue(generator.contains(official))
+        assertTrue(generator.contains("does not match the registered official release certificate"))
+        assertTrue(generator.contains("APK signing certificate does not match the expected official release certificate SHA-256"))
+        assertTrue(generator.indexOf("APK signing certificate does not match") < generator.indexOf("WriteAllText"))
+        val publisher = File(root(), "tools/gitcode/Publish-GitCodeAndroidRelease.ps1").readText()
+        assertTrue(publisher.contains("-ExpectedCertificateSha256 \$ExpectedCertificateSha256"))
+        assertTrue(publisher.contains("\$env:MYCODEX_ANDROID_RELEASE_CERT_SHA256"))
+        assertTrue(publisher.contains(official))
+        assertTrue(publisher.contains("does not match the registered official release certificate"))
+    }
+
+    @Test
+    fun publisherRequiresAStrictlyHigherVersionCodeBeforePublishing() {
+        val script = File(root(), "tools/gitcode/Publish-GitCodeAndroidRelease.ps1").readText()
+        val firstPublication = script.indexOf("New-Release \$releaseTag")
+        val tagCheck = script.lastIndexOf("\nAssert-VersionCodeIsUnpublished")
+        val liveCheck = script.indexOf("\$alreadyLive = Test-LiveStableManifest")
+        assertTrue(script.contains("refs/tags/android-v*"))
+        assertTrue(script.contains("increase versionCode"))
+        assertTrue(script.contains("if (\$liveCode -gt \$versionCode)"))
+        assertTrue(tagCheck in 0 until firstPublication)
+        assertTrue(liveCheck in 0 until firstPublication)
+    }
+
+    @Test
+    fun askPassAnswersTheUsernamePromptWithTheAccountName() {
+        val script = File(root(), "tools/gitcode/Publish-GitCodeAndroidRelease.ps1").readText()
+        assertFalse(script.contains("%1==Username"))
+        assertTrue(script.contains("set \"MYCODEX_ASKPASS_PROMPT=%~1\""))
+        assertTrue(script.contains("if /I \"%MYCODEX_ASKPASS_PROMPT:~0,8%\"==\"Username\" (echo gcw_SpGZ48lW)"))
     }
 
     @Test

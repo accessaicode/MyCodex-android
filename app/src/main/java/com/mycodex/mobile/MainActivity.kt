@@ -85,7 +85,8 @@ class MainActivity : ComponentActivity() {
             },
         )
         super.onCreate(savedInstanceState)
-        if (!isCurrentNotification(intent)) setIntent(Intent(this, MainActivity::class.java))
+        val handledNotice = savedInstanceState == null && (application as MyCodexApplication).cloudNotices.receive(intent)
+        if (handledNotice || !isCurrentNotification(intent)) setIntent(Intent(this, MainActivity::class.java))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             ContextCompat.registerReceiver(
                 this,
@@ -154,6 +155,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        (application as MyCodexApplication).cloudNotices.setResumed(true)
         syncSystemTheme()
         (application as MyCodexApplication).androidUpdates.apply {
             setForeground(true)
@@ -163,23 +165,34 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (isCurrentNotification(intent)) setIntent(intent)
+        val handledNotice = (application as MyCodexApplication).cloudNotices.receive(intent)
+        if (handledNotice) setIntent(Intent(this, MainActivity::class.java))
+        else if (isCurrentNotification(intent)) setIntent(intent)
     }
 
     private fun isCurrentNotification(intent: Intent?): Boolean {
         if (intent?.hasExtra(RemoteTaskForegroundService.EXTRA_HOST_ID) != true) return true
-        return (application as MyCodexApplication).deviceSelection.isCurrent(
+        val app = application as MyCodexApplication
+        if (app.cloudDirectory.sessions.storageUnavailable.value) return false
+        return app.deviceSelection.isCurrent(
             intent.getStringExtra(RemoteTaskForegroundService.EXTRA_HOST_ID),
             intent.getLongExtra(RemoteTaskForegroundService.EXTRA_GENERATION, 0),
         )
     }
 
     override fun onPause() {
+        (application as MyCodexApplication).cloudNotices.setResumed(false)
         (application as MyCodexApplication).androidUpdates.setForeground(false)
         super.onPause()
     }
 
+    override fun onStop() {
+        if (!isChangingConfigurations) (application as MyCodexApplication).leftScreen = true
+        super.onStop()
+    }
+
     override fun onDestroy() {
+        if (isFinishing) (application as MyCodexApplication).cloudNotices.open.value = null
         if (systemThemeReceiverRegistered) {
             unregisterReceiver(systemThemeReceiver)
             systemThemeReceiverRegistered = false

@@ -11,7 +11,22 @@ data class RemoteApprovalRequest(
     val detailsText: String?,
     val canApproveForSession: Boolean,
     val decisions: List<RemoteApprovalDecisionOption>,
-)
+) {
+    /**
+     * The summary when it adds something: hosts repeat it as the question or as the first paragraph of the details.
+     * Only whole lines count as repeated, so nothing is left out that the details do not show in full.
+     */
+    val distinctSummaryText: String?
+        get() = summaryText?.takeUnless { summary ->
+            summary.trim() == questionText.trim() || detailsText.orEmpty().containsLines(summary)
+        }
+}
+
+private fun String.containsLines(text: String): Boolean {
+    val lines = lines().map(String::trim)
+    val wanted = text.trim().lines().map(String::trim)
+    return wanted.any(String::isNotEmpty) && lines.windowed(wanted.size).any { it == wanted }
+}
 
 data class RemoteApprovalDecisionOption(
     val decision: RemoteApprovalDecision,
@@ -48,24 +63,24 @@ fun JSONObject.toRemoteApprovalRequest(): RemoteApprovalRequest {
                 add(
                     RemoteApprovalDecisionOption(
                         decision = decision,
-                        label = item.optString("label").ifBlank { decision.defaultLabel() },
+                        label = item.optionalString("label") ?: decision.defaultLabel(),
                         enabled = item.optBoolean("enabled", true),
                     ),
                 )
             }
         }
     }.ifEmpty {
-        listOf(
+        if (has("decisions")) emptyList() else listOf(
             RemoteApprovalDecisionOption(RemoteApprovalDecision.AllowOnce, "允许一次", true),
             RemoteApprovalDecisionOption(RemoteApprovalDecision.Decline, "拒绝", true),
         )
     }
 
     return RemoteApprovalRequest(
-        requestId = optString("requestId"),
+        requestId = optionalString("requestId").orEmpty(),
         sessionId = optionalString("sessionId"),
-        title = optString("title").ifBlank { "审批请求" },
-        questionText = optString("questionText").ifBlank { optString("summaryText").ifBlank { "允许此请求？" } },
+        title = optionalString("title") ?: "审批请求",
+        questionText = optionalString("questionText") ?: optionalString("summaryText") ?: "允许此请求？",
         summaryText = optionalString("summaryText"),
         detailsText = optionalString("detailsText"),
         canApproveForSession = optBoolean("canApproveForSession", false),
@@ -87,15 +102,5 @@ private fun RemoteApprovalDecision.defaultLabel(): String {
         RemoteApprovalDecision.AllowOnce -> "允许一次"
         RemoteApprovalDecision.AllowForSession -> "允许本会话"
         RemoteApprovalDecision.Decline -> "拒绝"
-    }
-}
-
-private fun JSONObject.optionalString(key: String): String? {
-    if (!has(key) || isNull(key)) {
-        return null
-    }
-
-    return optString(key).takeUnless {
-        it.isBlank() || it.equals("null", ignoreCase = true)
     }
 }

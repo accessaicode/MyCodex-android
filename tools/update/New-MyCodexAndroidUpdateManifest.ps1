@@ -7,7 +7,12 @@ param(
     [string]$ReleaseNotesZhCn,
     [string]$ReleaseNotesEnUs,
     [string]$OutputPath,
-    [string]$AssetUrlSuffix = "/download"
+    [string]$AssetUrlSuffix = "/download",
+    # SHA-256 fingerprint of the official release signing certificate (hex, colons optional). Optional: defaults to
+    # MYCODEX_ANDROID_RELEASE_CERT_SHA256, then to the registered official certificate; any value must match the latter.
+    [string]$ExpectedCertificateSha256,
+    # Allows a stable manifest for an APK whose cloud_api_origin is not the production origin.
+    [switch]$AllowNonProductionCloudOrigin
 )
 
 $ErrorActionPreference = "Stop"
@@ -29,6 +34,19 @@ if ($VersionName.Length -gt 64 -or $VersionName -notmatch '^[A-Za-z0-9._-]+$') {
     throw "VERSION_NAME is not safe for Android release naming. Use 1-64 ASCII letters, digits, dots, underscores, or hyphens."
 }
 if ([string]::IsNullOrWhiteSpace($ReleaseNotesZhCn)) { throw "Stable releases require Chinese release notes." }
+$productionCloudOrigin = "https://api.mycodex.zdyi.net"
+# The public certificate pin is documented in docs/android-online-update-requirements.md.
+# A supplied fingerprint must match this pin.
+$officialCertificateSha256 = "a676faf63c3216406bab7727cbb82a6cd1e72b247496c99e5d2ad31623fff855"
+if ([string]::IsNullOrWhiteSpace($ExpectedCertificateSha256)) { $ExpectedCertificateSha256 = $env:MYCODEX_ANDROID_RELEASE_CERT_SHA256 }
+if ([string]::IsNullOrWhiteSpace($ExpectedCertificateSha256)) { $ExpectedCertificateSha256 = $officialCertificateSha256 }
+if (($ExpectedCertificateSha256 -replace '[\s:]', '').ToLowerInvariant() -ne $officialCertificateSha256) {
+    throw "The expected signing certificate SHA-256 does not match the registered official release certificate."
+}
+$expectedCertificate = ($ExpectedCertificateSha256 -replace '[\s:]', '').ToLowerInvariant()
+if ($expectedCertificate -notmatch '^[0-9a-f]{64}$') {
+    throw "The expected signing certificate SHA-256 must be 64 hexadecimal characters."
+}
 
 $apk = (Resolve-Path -LiteralPath $ApkPath).Path
 $expectedName = "MyCodex-Android-v$VersionName-c$VersionCode.apk"
@@ -64,6 +82,18 @@ $apkApplicationId = Invoke-ApkAnalyzer "application-id"
 $apkVersionCode = [long](Invoke-ApkAnalyzer "version-code")
 $apkVersionName = Invoke-ApkAnalyzer "version-name"
 $apkMinSdk = [int](Invoke-ApkAnalyzer "min-sdk")
+$origin = (& $apkanalyzer resources value --config default --type string --name cloud_api_origin $apk | Out-String).Trim()
+$uri = $null
+if ($LASTEXITCODE -ne 0 -or -not [uri]::TryCreate($origin, [UriKind]::Absolute, [ref]$uri) -or
+    $uri.Scheme -ne 'https' -or $uri.IsLoopback -or $uri.UserInfo -or $uri.Query -or $uri.Fragment -or $uri.AbsolutePath -ne '/') {
+    throw "The release APK needs a public HTTPS cloud_api_origin. Rebuild with the mycodexApiOrigin Gradle property."
+}
+if ($origin.TrimEnd('/') -ne $productionCloudOrigin) {
+    if (-not $AllowNonProductionCloudOrigin) {
+        throw "The release APK cloud_api_origin is not the production origin $productionCloudOrigin. Rebuild without mycodexApiOrigin, or pass -AllowNonProductionCloudOrigin for a deliberate non-production stable release."
+    }
+    Write-Warning "Generating a stable manifest for an APK that uses the non-production cloud origin $origin."
+}
 if ($apkApplicationId -ne "com.mycodex.mobile") { throw "APK application ID mismatch." }
 if ($apkVersionCode -ne $VersionCode -or $apkVersionName -ne $VersionName) { throw "APK version does not match version.properties." }
 $stableManifestUrl = "https://api.gitcode.com/api/v5/repos/gcw_SpGZ48lW/mycodex-updates/releases/updates-android-stable/attach_files/android-stable.json/download"
@@ -71,8 +101,13 @@ $apkManifestUrl = (& $apkanalyzer resources value --config default --name update
 if ($LASTEXITCODE -ne 0 -or $apkManifestUrl -ne $stableManifestUrl) { throw "APK stable manifest URL is invalid." }
 $signatureOutput = (& $apksigner verify --print-certs $apk 2>&1 | Out-String)
 if ($LASTEXITCODE -ne 0) { throw "APK signature verification failed." }
-$certificateSha256 = [regex]::Match($signatureOutput, '(?im)Signer #1 certificate SHA-256 digest:\s*([0-9a-f]+)').Groups[1].Value
-if ($certificateSha256.Length -ne 64) { throw "Unable to read the APK signing certificate SHA-256 fingerprint." }
+$signerCertificates = @([regex]::Matches($signatureOutput, '(?im)^(?:Signer #\d+ |V\d+(?:\.\d+)* Signer: )certificate SHA-256 digest:[ \t]*([0-9a-f]{64})[ \t]*\r?$') |
+    ForEach-Object { $_.Groups[1].Value.ToLowerInvariant() } | Select-Object -Unique)
+if ($signerCertificates.Count -eq 0) { throw "Unable to read the APK signing certificate SHA-256 fingerprint." }
+if ($signerCertificates.Count -ne 1 -or $signerCertificates[0] -ne $expectedCertificate) {
+    throw "APK signing certificate does not match the expected official release certificate SHA-256."
+}
+$certificateSha256 = $signerCertificates[0]
 
 $size = (Get-Item -LiteralPath $apk).Length
 $sha256 = (Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash.ToLowerInvariant()

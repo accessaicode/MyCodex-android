@@ -6,7 +6,7 @@ import org.junit.Test
 
 class RemoteTaskForegroundServiceSourceContractTest {
     @Test
-    fun acceptedRemoteTaskUsesSharedForegroundConnectionAndVibration() {
+    fun sendPreparesSharedConnectionAndLeavesTaskAlertsToTheNoticeHandler() {
         val manifest = readProjectFile("src/main/AndroidManifest.xml")
         val appSource = readProjectFile("src/main/java/com/mycodex/mobile/MyCodexApp.kt")
         val screenSource = readProjectFile("src/main/java/com/mycodex/mobile/coding/CodingScreens.kt")
@@ -16,13 +16,22 @@ class RemoteTaskForegroundServiceSourceContractTest {
         assertTrue(manifest.contains("android.permission.VIBRATE"))
         assertTrue(manifest.contains("android:foregroundServiceType=\"remoteMessaging\""))
         assertTrue(appSource.contains("relayConnection(currentDevice)"))
-        assertTrue(
-            Regex(
-                """LaunchedEffect\(state\.generating\)\s*\{[\s\S]{0,500}RemoteTaskForegroundService\.start[\s\S]{0,500}RemoteTaskForegroundService\.stop""",
-            ).containsMatchIn(screenSource),
-        )
-        assertTrue(serviceSource.contains("startForeground"))
-        assertTrue(serviceSource.contains("VibrationEffect.createOneShot"))
+        assertTrue(screenSource.substringAfter("onPreparing = {").substringBefore("}").contains("trackTask()"))
+        assertTrue(screenSource.substringAfter("onRejected = {").substringBefore("onAccepted = {").contains("stopped = true"))
+        assertTrue(screenSource.substringAfter("LaunchedEffect(controller, state.generating)").substringBefore("LaunchedEffect(controller, canOperate").contains("stopped = false"))
+        assertTrue(screenSource.substringAfter("controller.stopGeneration {").substringBefore("onAttachmentClick").contains("stopped = true"))
+        // Foreground promotion order is covered behaviourally by relay.RemoteTaskForegroundServicePlanTest.
+        assertTrue(!serviceSource.contains("VibrationEffect.createOneShot"))
+        assertTrue(!serviceSource.contains("notices.post("))
+    }
+
+    /** What sounds is covered by relay.RemoteTaskForegroundServicePlanTest. */
+    @Test
+    fun aSilentConnectionStatusIsNotSoundedByTheSystemInstead() {
+        val start = readProjectFile("src/main/java/com/mycodex/mobile/relay/RemoteTaskForegroundService.kt")
+            .substringAfter("private fun startAsForeground(").substringBefore("companion object")
+        assertTrue(start.contains("val silent = !alert || playStatusTone()"))
+        assertTrue(start.contains("if (silent) setGroup(notices.connectionChannel).setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY)"))
     }
 
     private fun readProjectFile(relativePath: String): String {

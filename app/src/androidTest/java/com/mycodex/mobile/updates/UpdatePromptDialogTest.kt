@@ -1,5 +1,7 @@
 package com.mycodex.mobile.updates
 
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -28,6 +30,7 @@ class UpdatePromptDialogTest {
             }
         }
 
+        compose.onNode(SemanticsMatcher.expectValue(SemanticsProperties.PaneTitle, "发现新版本 1.2.0")).assertExists()
         compose.onNodeWithText("发现新版本 1.2.0").assertExists()
         compose.onNodeWithTag("update_release_notes").assertExists()
         compose.onNodeWithText("第一项\n第二项\n第三项").assertExists()

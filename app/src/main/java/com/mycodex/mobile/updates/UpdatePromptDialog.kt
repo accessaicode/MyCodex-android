@@ -5,7 +5,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -14,6 +13,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.mycodex.mobile.TitledAlertDialog
 import java.util.Locale
 
 @Composable
@@ -22,9 +22,9 @@ internal fun UpdatePromptDialog(
     onLater: () -> Unit,
     onUpdateNow: () -> Unit,
 ) {
-    AlertDialog(
+    TitledAlertDialog(
         onDismissRequest = onLater,
-        title = { Text("发现新版本 ${release.versionName}") },
+        title = "发现新版本 ${release.versionName}",
         text = {
             Column(
                 modifier = Modifier

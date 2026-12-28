@@ -6,13 +6,14 @@ data class CodingComposerState(
     val sending: Boolean = false,
     val generating: Boolean = false,
     val stopping: Boolean = false,
+    val connected: Boolean = true,
 ) {
     val submittedText: String
         get() = text.trim()
 
     val canSend: Boolean
-        get() = (submittedText.isNotEmpty() || attachmentCount > 0) && !sending && !stopping
+        get() = (submittedText.isNotEmpty() || attachmentCount > 0) && connected && !sending && !stopping
 
     val canStop: Boolean
-        get() = generating && !sending && !stopping
+        get() = generating && connected && !sending && !stopping
 }

@@ -48,12 +48,27 @@ class AndroidUpdateSourceContractTest {
     }
 
     @Test
+    fun everyBuildParsesOnlyTheStableChannel() {
+        val controller = source("app/src/main/java/com/mycodex/mobile/updates/AndroidUpdateController.kt")
+        assertTrue(controller.contains("AndroidUpdateManifestParser()"))
+        assertFalse(controller.contains("\"dev\""))
+    }
+
+    @Test
+    fun softInputModeIsDeclaredOnTheActivity() {
+        val manifest = source("app/src/main/AndroidManifest.xml")
+        val application = manifest.substringAfter("<application").substringBefore(">")
+        val activity = manifest.substringAfter("android:name=\"com.mycodex.mobile.MainActivity\"").substringBefore(">")
+        assertFalse(application.contains("windowSoftInputMode"))
+        assertTrue(activity.contains("android:windowSoftInputMode=\"adjustResize\""))
+    }
+
+    @Test
     fun profileEntryIsBetweenLocalSettingsAndDiagnostics() {
         val app = source("app/src/main/java/com/mycodex/mobile/MyCodexApp.kt")
-        val local = app.indexOf("testTag = \"profile_local_settings_row\"")
-        val update = app.indexOf("testTag = \"profile_check_updates_row\"")
-        val diagnostics = app.indexOf("testTag = \"profile_share_logs_row\"")
-        assertTrue(local in 0 until update && update in 0 until diagnostics)
+        val about = source("app/src/main/java/com/mycodex/mobile/WorkspaceNavigation.kt")
+        assertTrue(app.contains("AppScreen.About.name -> AboutPage("))
+        assertTrue(about.indexOf("检查更新") in 0 until about.indexOf("分享诊断日志"))
         assertTrue(app.contains("UpdateToastHost("))
         assertTrue(app.contains("UpdatePromptDialog("))
         assertTrue(app.contains("updatePromptVisible && updatePromptAllowed"))

@@ -1,5 +1,6 @@
 package com.mycodex.mobile.coding
 
+import com.mycodex.mobile.relay.interactionRequestId
 import com.mycodex.mobile.relay.RemoteEventPayload
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -26,11 +27,29 @@ class RemoteToolInputController(
     private val canceler: suspend (String) -> RemoteToolInputResponseResult,
 ) {
     private val queue = ArrayDeque<RemoteToolInputRequest>()
+    private val pending = MutableStateFlow<List<RemoteToolInputRequest>>(emptyList())
+    val requests = pending.asStateFlow()
+    private fun publishRequests() { pending.value = listOfNotNull(mutableState.value.activeRequest) + queue }
     private val seenRequestIds = LinkedHashSet<String>()
     private val mutableState = MutableStateFlow(RemoteToolInputUiState())
     private var eventJob: Job? = null
 
     val state: StateFlow<RemoteToolInputUiState> = mutableState.asStateFlow()
+
+    private val savedAnswers = mutableMapOf<String, Map<String, List<String>>>()
+    fun select(requestId: String): Boolean {
+        val state = mutableState.value
+        val current = state.activeRequest ?: return false
+        if (current.requestId == requestId) return true
+        if (state.submitting || state.canceling) return false
+        val chosen = queue.firstOrNull { it.requestId == requestId } ?: return false
+        queue.remove(chosen)
+        queue.addFirst(current)
+        savedAnswers[current.requestId] = state.answers
+        mutableState.value = RemoteToolInputUiState(activeRequest = chosen, answers = savedAnswers.remove(chosen.requestId).orEmpty())
+        publishRequests()
+        return true
+    }
 
     fun start() {
         if (eventJob != null) {
@@ -48,6 +67,8 @@ class RemoteToolInputController(
         eventJob?.cancel()
         eventJob = null
         queue.clear()
+        pending.value = emptyList()
+        savedAnswers.clear()
         seenRequestIds.clear()
         mutableState.value = RemoteToolInputUiState()
     }
@@ -60,8 +81,8 @@ class RemoteToolInputController(
         previouslyKnown.filterNot { it in pending }.forEach(::completeRequest)
     }
 
-    fun updateAnswer(questionId: String, values: List<String>) {
-        if (questionId.isBlank()) {
+    fun updateAnswer(questionId: String, values: List<String>, requestId: String? = mutableState.value.activeRequest?.requestId) {
+        if (requestId == null || mutableState.value.activeRequest?.requestId != requestId || questionId.isBlank()) {
             return
         }
 
@@ -72,8 +93,9 @@ class RemoteToolInputController(
         )
     }
 
-    fun submit() {
+    fun submit(requestId: String? = mutableState.value.activeRequest?.requestId) {
         val request = mutableState.value.activeRequest ?: return
+        if (requestId != request.requestId) return
         if (mutableState.value.submitting || mutableState.value.canceling) {
             return
         }
@@ -87,13 +109,14 @@ class RemoteToolInputController(
             return
         }
 
+        mutableState.value = mutableState.value.copy(
+            submitting = true,
+            statusText = "正在提交。",
+            errorCode = null,
+        )
         scope.launch {
-            mutableState.value = mutableState.value.copy(
-                submitting = true,
-                statusText = "正在提交。",
-                errorCode = null,
-            )
             val result = responder(request.requestId, answers)
+            if (mutableState.value.activeRequest !== request) return@launch
             if (result.state == RemoteToolInputResponseState.Completed && result.completed || result.errorCode == "request_not_found") {
                 completeRequest(request.requestId)
                 return@launch
@@ -102,25 +125,27 @@ class RemoteToolInputController(
             val error = result.errorCode ?: result.state.name.lowercase()
             mutableState.value = mutableState.value.copy(
                 submitting = false,
-                statusText = "提交失败：$error",
+                statusText = "提交失败：${remoteWriteErrorText(error)}",
                 errorCode = error,
             )
         }
     }
 
-    fun cancel() {
+    fun cancel(requestId: String? = mutableState.value.activeRequest?.requestId) {
         val request = mutableState.value.activeRequest ?: return
+        if (requestId != request.requestId) return
         if (mutableState.value.submitting || mutableState.value.canceling) {
             return
         }
 
+        mutableState.value = mutableState.value.copy(
+            canceling = true,
+            statusText = "正在${request.dismissActionLabel}。",
+            errorCode = null,
+        )
         scope.launch {
-            mutableState.value = mutableState.value.copy(
-                canceling = true,
-                statusText = "正在${request.dismissActionLabel}。",
-                errorCode = null,
-            )
             val result = canceler(request.requestId)
+            if (mutableState.value.activeRequest !== request) return@launch
             if (result.completed || result.errorCode == "request_not_found") {
                 completeRequest(request.requestId)
                 return@launch
@@ -129,7 +154,7 @@ class RemoteToolInputController(
             val error = result.errorCode ?: result.state.name.lowercase()
             mutableState.value = mutableState.value.copy(
                 canceling = false,
-                statusText = "${request.dismissActionLabel}失败：$error",
+                statusText = "${request.dismissActionLabel}失败：${remoteWriteErrorText(error)}",
                 errorCode = error,
             )
         }
@@ -139,10 +164,10 @@ class RemoteToolInputController(
         val result = linkedMapOf<String, List<String>>()
         for (question in request.questions) {
             val values = mutableState.value.answers[question.id].orEmpty()
-            val normalized = if (values.firstOrNull() == "__other__") {
-                values.getOrNull(1)?.trim()?.takeIf { it.isNotBlank() }?.let { listOf(it) }
+            val normalized = if (question.isOther && question.options.isNotEmpty() && values.firstOrNull() == "__other__") {
+                values.getOrNull(1)?.let { if (question.isSecret) it else it.trim() }?.takeIf { it.isNotEmpty() }?.let { listOf(it) }
             } else {
-                values.map { it.trim() }.filter { it.isNotBlank() }.takeIf { it.isNotEmpty() }
+                values.map { if (question.isSecret) it else it.trim() }.filter { it.isNotEmpty() }.takeIf { it.isNotEmpty() }
             }
 
             if (normalized == null) {
@@ -157,8 +182,8 @@ class RemoteToolInputController(
 
     private fun handleEvent(event: RemoteEventPayload) {
         when (event.eventType) {
-            "tool.input.requested" -> enqueue(event.payload.toRemoteToolInputRequest())
-            "tool.input.completed" -> completeRequest(event.payload.optString("requestId").ifBlank { event.requestId.orEmpty() })
+            "tool.input.requested" -> enqueue(event.payload.toRemoteToolInputRequest().copy(requestId = event.interactionRequestId()))
+            "tool.input.completed" -> completeRequest(event.interactionRequestId())
         }
     }
 
@@ -169,22 +194,25 @@ class RemoteToolInputController(
 
         if (mutableState.value.activeRequest == null) {
             mutableState.value = RemoteToolInputUiState(activeRequest = request)
+            publishRequests()
             return
         }
 
         queue.addLast(request)
+        publishRequests()
     }
 
     private fun completeRequest(requestId: String) {
-        if (requestId.isNotBlank()) {
-            seenRequestIds.remove(requestId)
-            queue.removeAll { request -> request.requestId == requestId }
-        }
+        if (requestId.isBlank()) return
+        seenRequestIds.remove(requestId)
+        savedAnswers.remove(requestId)
+        queue.removeAll { it.requestId == requestId }
 
         val active = mutableState.value.activeRequest
-        if (active != null && (requestId.isBlank() || active.requestId == requestId)) {
+        if (active?.requestId == requestId) {
             val next = queue.removeFirstOrNull()
-            mutableState.value = RemoteToolInputUiState(activeRequest = next)
+            mutableState.value = RemoteToolInputUiState(activeRequest = next, answers = next?.let { savedAnswers.remove(it.requestId) }.orEmpty())
         }
+        publishRequests()
     }
 }

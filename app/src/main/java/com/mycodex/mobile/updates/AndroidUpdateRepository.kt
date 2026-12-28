@@ -33,17 +33,38 @@ internal data class UpdateHttpResponse(
 internal data class UpdateDownloadResponse(val code: Int, val finalUrl: URI, val bytesWritten: Long)
 
 internal class OkHttpUpdateTransport : UpdateHttpTransport {
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
-        .callTimeout(60, TimeUnit.SECONDS)
+    /**
+     * Shared connection pool, redirect pinning and per-operation timeouts. A stalled transfer still fails through the
+     * connect and read timeouts; only the manifest request also has a total call deadline.
+     */
+    private val baseClient = OkHttpClient.Builder()
+        .connectTimeout(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .readTimeout(READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .retryOnConnectionFailure(false)
+        .addNetworkInterceptor { chain ->
+            val request = chain.request()
+            if (!isAllowedGitCodeHttps(request.url.toUri())) throw IOException("redirect_host")
+            chain.proceed(request)
+        }
         .followRedirects(true)
         .followSslRedirects(false)
         .build()
 
+    /** The manifest is at most 256 KiB, so a total deadline bounds a slow or trickling response. */
+    internal val manifestClient: OkHttpClient = baseClient.newBuilder()
+        .callTimeout(MANIFEST_CALL_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .build()
+
+    /**
+     * APKs can be up to 200 MiB, which legitimately takes longer than any fixed total deadline on a slow network.
+     * The download therefore has no call timeout and relies on the connect and read timeouts.
+     */
+    internal val downloadClient: OkHttpClient = baseClient.newBuilder()
+        .callTimeout(0, TimeUnit.MILLISECONDS)
+        .build()
+
     override suspend fun get(url: URI): UpdateHttpResponse = suspendCancellableCoroutine { continuation ->
-        val call = client.newCall(Request.Builder().url(url.toString()).get().build())
+        val call = manifestClient.newCall(Request.Builder().url(url.toString()).get().build())
         continuation.invokeOnCancellation { call.cancel() }
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
@@ -81,7 +102,7 @@ internal class OkHttpUpdateTransport : UpdateHttpTransport {
         maximumBytes: Long,
         onProgress: (Long) -> Unit,
     ): UpdateDownloadResponse = withContext(Dispatchers.IO) {
-        val call = client.newCall(Request.Builder().url(url.toString()).get().build())
+        val call = downloadClient.newCall(Request.Builder().url(url.toString()).get().build())
         call.execute().use { response ->
             val finalUrl = URI(response.request.url.toString())
             requireAllowedResponseChain(response)
@@ -101,6 +122,12 @@ internal class OkHttpUpdateTransport : UpdateHttpTransport {
             }
             UpdateDownloadResponse(response.code, finalUrl, written)
         }
+    }
+
+    internal companion object {
+        const val CONNECT_TIMEOUT_SECONDS = 15L
+        const val READ_TIMEOUT_SECONDS = 45L
+        const val MANIFEST_CALL_TIMEOUT_SECONDS = 60L
     }
 }
 

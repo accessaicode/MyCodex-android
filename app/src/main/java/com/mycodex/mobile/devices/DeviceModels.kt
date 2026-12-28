@@ -1,36 +1,5 @@
 package com.mycodex.mobile.devices
 
-import com.mycodex.mobile.security.PairingPackage
-import com.mycodex.mobile.security.PairingClaimHeader
-
-data class ImportedPairingPackage(
-    val pairingPackage: PairingPackage,
-    val hostSignature: ByteArray,
-    val originalUri: String,
-)
-
-data class PairingClaimSubmission(
-    val header: PairingClaimHeader,
-    val nonce: ByteArray,
-    val ciphertext: ByteArray,
-)
-
-data class PairingClaimCreated(
-    val claimId: String,
-    val claimAccessToken: String,
-    val status: String,
-    val expiresAt: Long,
-)
-
-data class PairingClaimStatus(
-    val claimId: String,
-    val status: String,
-    val updatedAt: Long,
-    val approvalHeader: ByteArray?,
-    val approvalNonce: ByteArray?,
-    val approvalCiphertext: ByteArray?,
-)
-
 data class DeviceBinding(
     val relayUrl: String,
     val relaySigningPublicKey: String,
@@ -49,13 +18,6 @@ data class DeviceBinding(
     val bindingVersion: Int,
 )
 
-sealed interface PairingUiState {
-    data object Idle : PairingUiState
-    data class Waiting(val target: String, val shortCode: String) : PairingUiState
-    data class Succeeded(val binding: DeviceBinding) : PairingUiState
-    data class Failed(val code: String) : PairingUiState
-}
-
 data class ManagedDevice(
     val binding: DeviceBinding,
     val createdAtEpochMillis: Long,
@@ -65,18 +27,10 @@ data class ManagedDevice(
         get() = binding.hostId
     val displayName: String
         get() = binding.hostName?.takeIf { it.isNotBlank() } ?: binding.hostId
-    val relayHost: String
-        get() = java.net.URI(binding.relayUrl).host
-    val relayPort: Int
-        get() = java.net.URI(binding.relayUrl).port.takeIf { it > 0 } ?: 443
-    val certificateSha256: String?
-        get() = binding.certificateSha256
     val tenantId: String
         get() = binding.tenantId
     val hostId: String
         get() = binding.hostId
-    val hostName: String?
-        get() = binding.hostName
     val deviceId: String
         get() = binding.deviceId
 }

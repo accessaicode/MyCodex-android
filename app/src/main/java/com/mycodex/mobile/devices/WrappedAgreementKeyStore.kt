@@ -90,12 +90,6 @@ internal class WrappedAgreementKeyStore(
         return record.publicKey.clone()
     }
 
-    fun deriveAgreement(deviceId: String, keyVersion: Int, peerPublicKey: ByteArray): ByteArray {
-        require(SecureRemoteCrypto.isValidP256PublicKey(peerPublicKey))
-        val privateKey = loadPrivateKey(deviceId, keyVersion)
-        return SecureRemoteCrypto.deriveAgreement(privateKey, peerPublicKey)
-    }
-
     fun delete() {
         atomicFile.delete()
         val keyStore = loadAndroidKeyStore()

@@ -15,7 +15,8 @@ class DevicePreferencesStoreTest {
         val restored = DevicePreferencesStore.deserializeDeviceForStorage(serialized)
 
         assertEquals(device, restored)
-        assertTrue(serialized.startsWith("secure-v1\t"))
+        assertTrue(serialized.startsWith("cloud-v2\t"))
+        assertNull(DevicePreferencesStore.deserializeDeviceForStorage(serialized.replaceFirst("cloud-v2", "secure-v1")))
     }
 
     @Test

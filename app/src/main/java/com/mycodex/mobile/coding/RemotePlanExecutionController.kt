@@ -1,5 +1,6 @@
 package com.mycodex.mobile.coding
 
+import com.mycodex.mobile.relay.interactionRequestId
 import com.mycodex.mobile.relay.RemoteEventPayload
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -23,11 +24,27 @@ class RemotePlanExecutionController(
     private val responder: suspend (RemotePlanExecutionRequest, RemotePlanExecutionAction) -> RemotePlanExecutionResponseResult,
 ) {
     private val queue = ArrayDeque<RemotePlanExecutionRequest>()
+    private val pending = MutableStateFlow<List<RemotePlanExecutionRequest>>(emptyList())
+    val requests = pending.asStateFlow()
+    private fun publishRequests() { pending.value = listOfNotNull(mutableState.value.activeRequest) + queue }
     private val seenRequestIds = LinkedHashSet<String>()
     private val mutableState = MutableStateFlow(RemotePlanExecutionUiState())
     private var eventJob: Job? = null
 
     val state: StateFlow<RemotePlanExecutionUiState> = mutableState.asStateFlow()
+
+    fun select(requestId: String): Boolean {
+        val state = mutableState.value
+        val current = state.activeRequest ?: return false
+        if (current.requestId == requestId) return true
+        if (state.submitting) return false
+        val chosen = queue.firstOrNull { it.requestId == requestId } ?: return false
+        queue.remove(chosen)
+        queue.addFirst(current)
+        mutableState.value = RemotePlanExecutionUiState(activeRequest = chosen)
+        publishRequests()
+        return true
+    }
 
     fun start() {
         if (eventJob != null) {
@@ -45,6 +62,7 @@ class RemotePlanExecutionController(
         eventJob?.cancel()
         eventJob = null
         queue.clear()
+        pending.value = emptyList()
         seenRequestIds.clear()
         mutableState.value = RemotePlanExecutionUiState()
     }
@@ -57,19 +75,21 @@ class RemotePlanExecutionController(
         previouslyKnown.filterNot { it in pending }.forEach(::completeRequest)
     }
 
-    fun respond(action: RemotePlanExecutionAction) {
+    fun respond(action: RemotePlanExecutionAction, requestId: String? = mutableState.value.activeRequest?.requestId) {
         val request = mutableState.value.activeRequest ?: return
+        if (requestId != request.requestId) return
         if (mutableState.value.submitting) {
             return
         }
 
+        mutableState.value = mutableState.value.copy(
+            submitting = true,
+            statusText = "正在提交。",
+            errorCode = null,
+        )
         scope.launch {
-            mutableState.value = mutableState.value.copy(
-                submitting = true,
-                statusText = "正在提交。",
-                errorCode = null,
-            )
             val result = responder(request, action)
+            if (mutableState.value.activeRequest !== request) return@launch
             if (result.state == RemotePlanExecutionResponseState.Completed && result.completed || result.errorCode == "request_not_found") {
                 completeRequest(request.requestId)
                 return@launch
@@ -78,7 +98,7 @@ class RemotePlanExecutionController(
             val error = result.errorCode ?: result.state.name.lowercase()
             mutableState.value = mutableState.value.copy(
                 submitting = false,
-                statusText = "提交失败：$error",
+                statusText = "提交失败：${remoteWriteErrorText(error)}",
                 errorCode = error,
             )
         }
@@ -86,8 +106,8 @@ class RemotePlanExecutionController(
 
     private fun handleEvent(event: RemoteEventPayload) {
         when (event.eventType) {
-            "plan.execution.requested" -> enqueue(event.payload.toRemotePlanExecutionRequest())
-            "plan.execution.completed" -> completeRequest(event.payload.optString("requestId").ifBlank { event.requestId.orEmpty() })
+            "plan.execution.requested" -> enqueue(event.payload.toRemotePlanExecutionRequest().copy(requestId = event.interactionRequestId()))
+            "plan.execution.completed" -> completeRequest(event.interactionRequestId())
         }
     }
 
@@ -98,22 +118,24 @@ class RemotePlanExecutionController(
 
         if (mutableState.value.activeRequest == null) {
             mutableState.value = RemotePlanExecutionUiState(activeRequest = request)
+            publishRequests()
             return
         }
 
         queue.addLast(request)
+        publishRequests()
     }
 
     private fun completeRequest(requestId: String) {
-        if (requestId.isNotBlank()) {
-            seenRequestIds.remove(requestId)
-            queue.removeAll { it.requestId == requestId }
-        }
+        if (requestId.isBlank()) return
+        seenRequestIds.remove(requestId)
+        queue.removeAll { it.requestId == requestId }
 
         val active = mutableState.value.activeRequest
-        if (active != null && (requestId.isBlank() || active.requestId == requestId)) {
+        if (active?.requestId == requestId) {
             val next = queue.removeFirstOrNull()
             mutableState.value = RemotePlanExecutionUiState(activeRequest = next)
         }
+        publishRequests()
     }
 }

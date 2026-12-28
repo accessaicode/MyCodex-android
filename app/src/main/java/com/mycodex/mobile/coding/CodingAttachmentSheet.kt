@@ -36,6 +36,7 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
@@ -67,7 +68,13 @@ fun CodingAttachmentSheet(
         page = CodingAttachmentSheetPage.Grid
     }
 
+    val title = when (page) {
+        CodingAttachmentSheetPage.Grid -> "插入插件或技能"
+        CodingAttachmentSheetPage.Plugins -> "插件"
+        CodingAttachmentSheetPage.Skills -> "技能"
+    }
     ModalBottomSheet(
+        modifier = Modifier.semantics { paneTitle = title },
         onDismissRequest = onDismiss,
         dragHandle = null,
     ) {
@@ -83,7 +90,7 @@ fun CodingAttachmentSheet(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    "插入附件",
+                    title,
                     style = MaterialTheme.typography.titleLarge,
                     modifier = Modifier
                         .weight(1f)
@@ -106,7 +113,7 @@ fun CodingAttachmentSheet(
                 )
 
                 CodingAttachmentSheetPage.Plugins -> CodingAttachmentPicker(
-                    title = "插件",
+                    title = title,
                     loadingText = "正在加载插件",
                     emptyText = "没有可插入的插件",
                     load = { repository.loadPluginAttachments(sessionId) },
@@ -115,7 +122,7 @@ fun CodingAttachmentSheet(
                 )
 
                 CodingAttachmentSheetPage.Skills -> CodingAttachmentPicker(
-                    title = "技能",
+                    title = title,
                     loadingText = "正在加载技能",
                     emptyText = "没有可插入的技能",
                     load = { repository.loadSkillAttachments(sessionId) },
@@ -133,8 +140,8 @@ private fun CodingAttachmentActionGrid(
     onSkills: () -> Unit,
 ) {
     val actions = listOf(
-        CodingAttachmentAction("plugins", "插件"),
-        CodingAttachmentAction("skills", "技能"),
+        CodingAttachmentAction("plugins", "插入插件"),
+        CodingAttachmentAction("skills", "插入技能"),
     )
     LazyVerticalGrid(
         columns = GridCells.Adaptive(minSize = 148.dp),
@@ -239,7 +246,7 @@ private fun CodingAttachmentPicker(
                     modifier = Modifier.padding(12.dp),
                 ) {
                     Text(
-                        "${title}列表加载失败：$errorCode",
+                        "${title}列表加载失败：${remoteErrorText(errorCode)}",
                         modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                     )
                     Button(onClick = { reloadToken += 1 }) {
@@ -309,9 +316,9 @@ private fun CodingAttachmentPickerRow(
                 .clearAndSetSemantics {
                     contentDescription = listOfNotNull(
                         item.displayName,
-                        kindText,
                         stateText,
                         item.sourceText,
+                        item.summary?.takeIf(String::isNotBlank),
                     ).joinToString("，")
                     if (!alreadyInserted) {
                         onClick(label = "插入${kindText}") {
@@ -324,7 +331,7 @@ private fun CodingAttachmentPickerRow(
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Text(item.displayName, style = MaterialTheme.typography.titleSmall)
-            Text("$kindText，$stateText${item.sourceText?.let { "，$it" } ?: ""}", style = MaterialTheme.typography.bodySmall)
+            Text("$stateText${item.sourceText?.let { "，$it" } ?: ""}", style = MaterialTheme.typography.bodySmall)
             if (!item.summary.isNullOrBlank()) {
                 Text(item.summary, style = MaterialTheme.typography.bodySmall)
             }

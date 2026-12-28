@@ -23,26 +23,47 @@ internal sealed interface SecureRelayFrame {
 
 /** The wire format is deliberately small: all secure frames are flat JSON objects. */
 internal object SecureRelayFrames {
+    const val Version = 2L
     const val ClientHello = "session.client_hello"
     const val ServerHello = "session.server_hello"
     const val Confirmation = "session.confirmation"
     const val Envelope = "session.envelope"
-    const val MobileToWindows = "mobile_to_windows"
-    const val WindowsToMobile = "windows_to_mobile"
+    const val ControllerToHost = "controller_to_host"
+    const val HostToController = "host_to_controller"
     const val EncryptedJson = "encrypted-json"
     const val RpcRequest = "rpc.request"
     const val RpcResponse = "rpc.response"
     const val Event = "event"
-    const val Android = "android"
-    const val Windows = "windows"
-    const val MaxBusinessPlaintextBytes = 11 * 1024 * 1024
+    const val Controller = "controller"
+    const val Host = "host"
+    const val MaxBusinessPlaintextBytes = 1024 * 1024
     const val MaxCiphertextBytes = MaxBusinessPlaintextBytes + 16
-    const val MaxCiphertextBase64UrlChars = 15_379_136
-    const val MaxWireFrameBytes = 15_444_672
+    const val MaxCiphertextBase64UrlChars = (MaxCiphertextBytes * 4 + 2) / 3
+    const val MaxWireFrameBytes = MaxCiphertextBase64UrlChars + 64 * 1024
     const val MaxSequence = 4_294_967_295L
 
+    /** UTF-8 size check without copying the frame; a frame over [MaxWireFrameBytes] is refused unread. */
+    fun fitsWireFrame(text: String): Boolean {
+        if (text.length > MaxWireFrameBytes) return false
+        if (text.length.toLong() * 3 <= MaxWireFrameBytes) return true
+        var bytes = 0L
+        var index = 0
+        while (index < text.length) {
+            val character = text[index]
+            bytes += when {
+                character.code < 0x80 -> 1
+                character.code < 0x800 -> 2
+                character.isHighSurrogate() && index + 1 < text.length && text[index + 1].isLowSurrogate() -> { index++; 4 }
+                else -> 3
+            }
+            if (bytes > MaxWireFrameBytes) return false
+            index++
+        }
+        return true
+    }
+
     fun parse(text: String): SecureRelayFrame {
-        require(text.toByteArray(Charsets.UTF_8).size <= MaxWireFrameBytes)
+        require(fitsWireFrame(text))
         val fields = StrictFlatJson.parse(text)
         val frameType = fields.string("frameType")
         return when (frameType) {
@@ -84,7 +105,7 @@ internal object SecureRelayFrames {
     ): String {
         require(confirmation.size == 32)
         return json(
-            "protocolVersion" to SecureRemoteProtocol.VERSION.toLong(),
+            "protocolVersion" to Version,
             "frameType" to Confirmation,
             "sessionId" to sessionId,
             "tenantId" to tenantId,
@@ -138,7 +159,7 @@ internal object SecureRelayFrames {
             nonce = fields.base64("nonce", 32),
             createdAt = fields.long("createdAt"),
         )
-        require(hello.protocolVersion == SecureRemoteProtocol.VERSION.toLong())
+        require(hello.protocolVersion == Version)
         require(hello.bindingVersion > 0 && hello.keyVersion > 0)
         require(SecureRemoteCrypto.isValidP256PublicKey(hello.ephemeralPublicKey))
         return SecureRelayFrame.Hello(hello, fields.base64("signature", 64))
@@ -146,7 +167,7 @@ internal object SecureRelayFrames {
 
     private fun parseConfirmation(fields: StrictFlatJson.Fields): SecureRelayFrame.Confirmation {
         fields.requireExactly(CONFIRMATION_FIELDS)
-        require(fields.long("protocolVersion") == SecureRemoteProtocol.VERSION.toLong())
+        require(fields.long("protocolVersion") == Version)
         return SecureRelayFrame.Confirmation(
             sessionId = validSessionId(fields.string("sessionId")),
             tenantId = fields.string("tenantId"),
@@ -182,7 +203,7 @@ internal object SecureRelayFrames {
             payloadEncoding = fields.string("payloadEncoding"),
             nonce = nonce,
         )
-        require(envelope.protocolVersion == SecureRemoteProtocol.VERSION.toLong())
+        require(envelope.protocolVersion == Version)
         require(envelope.payloadEncoding == EncryptedJson)
         return SecureRelayFrame.Envelope(envelope, ciphertext)
     }
@@ -309,10 +330,19 @@ private object StrictFlatJson {
         }
 
         private fun readUnicode(): Char {
-            val digits = input.substring(offset, offset + 4)
-            require(digits.all { it.isDigit() || it.lowercaseChar() in 'a'..'f' })
-            offset += 4
-            return digits.toInt(16).toChar()
+            require(offset + 4 <= input.length)
+            var value = 0
+            repeat(4) {
+                // Only ASCII hex digits; Char.isDigit and toInt(16) would also accept other scripts' digits.
+                val digit = when (val character = input[offset++]) {
+                    in '0'..'9' -> character - '0'
+                    in 'a'..'f' -> character - 'a' + 10
+                    in 'A'..'F' -> character - 'A' + 10
+                    else -> throw IllegalArgumentException("Invalid unicode escape")
+                }
+                value = value * 16 + digit
+            }
+            return value.toChar()
         }
 
         private fun readLong(): Long {
@@ -321,7 +351,7 @@ private object StrictFlatJson {
             require(offset < input.length)
             if (input[offset] == '0') offset++ else {
                 require(input[offset] in '1'..'9')
-                while (offset < input.length && input[offset].isDigit()) offset++
+                while (offset < input.length && input[offset] in '0'..'9') offset++
             }
             val raw = input.substring(start, offset)
             val value = raw.toLongOrNull() ?: throw IllegalArgumentException("Invalid integer")

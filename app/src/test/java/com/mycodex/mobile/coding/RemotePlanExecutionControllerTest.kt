@@ -22,6 +22,7 @@ class RemotePlanExecutionControllerTest {
         advanceUntilIdle()
 
         assertEquals("plan-1", controller.state.value.activeRequest?.requestId)
+        assertEquals("session-1", controller.requests.value.single().sessionId)
         controller.stop()
     }
 
@@ -65,6 +66,7 @@ class RemotePlanExecutionControllerTest {
             payload = JSONObject()
                 .put("requestId", requestId)
                 .put("threadId", "thread-1")
+                .put("sessionId", "session-1")
                 .put("planText", "# Plan"),
         )
     }

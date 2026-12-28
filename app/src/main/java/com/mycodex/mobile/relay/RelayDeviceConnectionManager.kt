@@ -1,7 +1,8 @@
 package com.mycodex.mobile.relay
 
 import com.mycodex.mobile.devices.ManagedDevice
-import com.mycodex.mobile.devices.RelayCertificatePinning
+import com.mycodex.mobile.devices.DeviceBinding
+import com.mycodex.mobile.cloud.CloudError
 import com.mycodex.mobile.diagnostics.MobileDiagnostics
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -34,9 +35,12 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
+/** A single-use relay ticket request and the binding as Cloud reports it now (its bindingVersion may be newer). */
+class RelaySocketRequest(val request: Request, val binding: DeviceBinding)
+
 class RelayDeviceConnectionManager(
     private val device: ManagedDevice,
-    private val authenticationClient: RelayAuthenticationClient,
+    private val socketRequest: suspend (DeviceBinding) -> RelaySocketRequest,
     private val sessionSigner: (ByteArray) -> ByteArray,
     private val client: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(8, TimeUnit.SECONDS)
@@ -44,13 +48,17 @@ class RelayDeviceConnectionManager(
         .pingInterval(30, TimeUnit.SECONDS)
         .build(),
     private val commandTimeoutMillis: Long = 12_000L,
+    private val writes: PendingRemoteWrites? = null,
+    private val canReconnect: () -> Boolean = { true },
+    private val onConnected: (host: String) -> Unit = {},
 ) : RemoteCommandGateway, RemoteEventSource, Closeable {
     private companion object {
-        private const val TransportTimeoutMillis = 8_000L
+        // A paired computer may need a minute to start MyCodex or a closed target before the ticket can be issued.
+        private const val TransportTimeoutMillis = 80_000L
         private const val HandshakeTimeoutMillis = 8_000L
     }
 
-    private val relayClient = RelayCertificatePinning.withCertificatePin(client, device.certificateSha256)
+    private val relayClient = client.newBuilder().followRedirects(false).followSslRedirects(false).build()
     private val pending = ConcurrentHashMap<String, CompletableDeferred<RemoteEventPayload?>>()
     private val eventFlow = MutableSharedFlow<RemoteEventPayload>(replay = 0, extraBufferCapacity = 64)
     private val messageListSingleFlight = RemoteCommandSingleFlight<RemoteEventPayload?>()
@@ -59,7 +67,11 @@ class RelayDeviceConnectionManager(
     private val generationState = RelayGenerationState()
     private val established = MutableStateFlow(false)
     val connectionEstablished = established.asStateFlow()
+    internal val connectionEpoch: Long? get() = generationState.current().takeIf { established.value }
     @Volatile private var closed = false
+    /** Starts as the saved binding; each ticket refreshes it, e.g. after the computer re-approves this phone. */
+    @Volatile private var binding: DeviceBinding = device.binding
+    internal val currentBinding get() = binding
     @Volatile private var webSocket: WebSocket? = null
     @Volatile private var channel: SecureRelayChannel? = null
     @Volatile private var opening: CompletableDeferred<Boolean>? = null
@@ -84,10 +96,10 @@ class RelayDeviceConnectionManager(
         val token = pendingReplay.begin()
         try {
             val result = sendCommand(RemoteCommandPayload(commandType = "interaction.pending.list"))
-            val events = try { pendingInteractionEvents(result) } catch (_: RuntimeException) { null } ?: return null
+            val events = try { pendingInteractionEvents(result) } catch (_: Exception) { null } ?: return null
             for (event in events) {
                 requireActiveSelection()
-                pendingReplay.replay(token, event) { orderedEvents.trySend(it) }
+                pendingReplay.replay(token, event) { orderedEvents.trySend(it.copy(replayed = true)) }
             }
             return events.groupBy({ it.eventType }, { it.interactionRequestId() }).mapValues { it.value.toSet() }
         } finally {
@@ -97,16 +109,35 @@ class RelayDeviceConnectionManager(
 
     suspend fun connectForForegroundEvents(): Boolean = withContext(Dispatchers.IO) { ensureConnected() != null }
 
+    internal suspend fun connectForDeviceSelection(): Boolean = withContext(Dispatchers.IO) {
+        ensureConnected(reportCloudError = true) != null
+    }
+
     suspend fun reconnectForForegroundEvents(): Boolean = withContext(Dispatchers.IO) {
+        if (!canReconnect()) return@withContext false
         invalidateCurrent("reconnect")
         ensureConnected() != null
     }
 
     override suspend fun sendCommand(command: RemoteCommandPayload): RemoteEventPayload? {
         requireActiveSelection()
-        val singleFlightKey = command.messageListSingleFlightKey()
-        return (if (singleFlightKey == null) sendCommandOnce(command) else messageListSingleFlight.run(singleFlightKey) { sendCommandOnce(command) })
-            .also { requireActiveSelection() }
+        // A command that names its operation keeps it as is (a message send carries its draft's ID); the payload-keyed
+        // table only supplies IDs for the other protected writes.
+        val write = if (command.operationId != null) null else withContext(Dispatchers.IO) { writes?.prepare(binding, command) }
+        val outgoing = if (write == null) command else command.copy(operationId = write.operation)
+        val singleFlightKey = outgoing.messageListSingleFlightKey()
+        val response = if (singleFlightKey == null) sendCommandOnce(outgoing) else messageListSingleFlight.run(singleFlightKey) { sendCommandOnce(outgoing) }
+        if (write != null) withContext(Dispatchers.IO) { writes?.acknowledge(write, response) }
+        requireActiveSelection()
+        return response
+    }
+
+    /**
+     * Forgets the durable operation ID kept for [command] after an uncertain outcome. Call it once the app has
+     * confirmed (e.g. in the refreshed history) that the write landed, so a deliberate repeat is sent as a new operation.
+     */
+    override fun forgetPendingWrite(command: RemoteCommandPayload) {
+        writes?.forget(binding, command)
     }
 
     private suspend fun sendCommandOnce(command: RemoteCommandPayload): RemoteEventPayload? = withContext(Dispatchers.IO) {
@@ -154,12 +185,13 @@ class RelayDeviceConnectionManager(
         if (closed) throw CancellationException("device_selection_revoked")
     }
 
-    private suspend fun ensureConnected(): SecureRelayChannel? {
+    private suspend fun ensureConnected(reportCloudError: Boolean = false): SecureRelayChannel? {
         requireActiveSelection()
         establishedChannel()?.let { return it }
         return connectionMutex.withLock {
             requireActiveSelection()
             establishedChannel()?.let { return@withLock it }
+            if (!reportCloudError && !canReconnect()) return@withLock null
             if (generationState.current() != 0L) {
                 MobileDiagnostics.info("Remote", "Remote websocket replaced device=${MobileDiagnostics.shortId(device.deviceId)}")
                 invalidateCurrent("replaced")
@@ -181,27 +213,32 @@ class RelayDeviceConnectionManager(
             }
             val created = try {
                 withTimeout(remainingMillis(transportDeadlineNanos)) {
-                    val ticket = authenticationClient.ticket(device.binding)
+                    val ticket = socketRequest(binding)
+                    val refreshed = ticket.binding
+                    check(refreshed.tenantId == binding.tenantId && refreshed.hostId == binding.hostId &&
+                        refreshed.deviceId == binding.deviceId && refreshed.hostSigningPublicKey == binding.hostSigningPublicKey &&
+                        refreshed.hostAgreementPublicKey == binding.hostAgreementPublicKey) { "binding_mismatch" }
+                    if (refreshed.bindingVersion != binding.bindingVersion) {
+                        MobileDiagnostics.info("Remote", "binding_refreshed generation=$generation version=${refreshed.bindingVersion}")
+                    }
+                    binding = refreshed
                     MobileDiagnostics.info("Remote", "authentication_succeeded generation=$generation")
-                    val request = Request.Builder()
-                        .url(RelayRemoteEnvelopeFactory.buildWebSocketUrl(device))
-                        .addHeader("Authorization", "Bearer $ticket")
-                        .build()
                     synchronized(generationState) {
                         requireActiveSelection()
-                        relayClient.newWebSocket(request, listener(generation, opened, handshake)).also { webSocket = it }
+                        relayClient.newWebSocket(ticket.request, listener(generation, opened, handshake, refreshed)).also { webSocket = it }
                     }
                 }
             } catch (error: CancellationException) {
                 invalidateGeneration(generation, "cancelled")
                 if (error is TimeoutCancellationException) return@withLock null
                 throw error
-            } catch (error: RelayAuthenticationException) {
+            } catch (error: CloudError) {
                 MobileDiagnostics.warn("Remote", "authentication_failed generation=$generation code=${error.code}")
                 invalidateGeneration(generation, "authentication_failed")
+                if (reportCloudError) throw error
                 return@withLock null
-            } catch (error: RuntimeException) {
-                MobileDiagnostics.warn("Remote", "connection_setup_failed generation=$generation", error)
+            } catch (error: Exception) {
+                MobileDiagnostics.warn("Remote", "connection_setup_failed generation=$generation")
                 invalidateGeneration(generation, "connection_setup_failed")
                 return@withLock null
             }
@@ -221,6 +258,7 @@ class RelayDeviceConnectionManager(
             } else {
                 MobileDiagnostics.info("Remote", "handshake_established generation=$generation")
                 generationState.ifCurrent(generation) {
+                    onConnected(binding.hostId)
                     this.established.value = true
                     channel
                 }
@@ -232,11 +270,12 @@ class RelayDeviceConnectionManager(
         generation: Long,
         opened: CompletableDeferred<Boolean>,
         handshake: CompletableDeferred<Boolean>,
+        binding: DeviceBinding,
     ): WebSocketListener = object : WebSocketListener() {
         override fun onOpen(webSocket: WebSocket, response: Response) {
             MobileDiagnostics.info("Remote", "websocket_open generation=$generation http=${response.code}")
             val createdChannel = SecureRelayChannel(
-                binding = device.binding,
+                binding = binding,
                 signer = sessionSigner,
                 sendText = { text -> generationState.isCurrent(generation) && webSocket.send(text) },
                 onInvalid = { reason -> invalidateGeneration(generation, reason) },
@@ -250,7 +289,7 @@ class RelayDeviceConnectionManager(
             if (!accepted) { webSocket.cancel(); return }
             val started = try {
                 createdChannel.start()
-            } catch (error: RuntimeException) {
+            } catch (error: Exception) {
                 MobileDiagnostics.warn("Remote", "hello_create_failed generation=$generation", error)
                 false
             }
@@ -265,7 +304,8 @@ class RelayDeviceConnectionManager(
             val secureChannel = generationState.ifCurrent(generation) {
                 if (this@RelayDeviceConnectionManager.webSocket === webSocket) channel else null
             } ?: return
-            if (text.toByteArray(Charsets.UTF_8).size > SecureRelayFrames.MaxWireFrameBytes) {
+            // OkHttp has already buffered the message; refuse it before making further copies.
+            if (!SecureRelayFrames.fitsWireFrame(text)) {
                 invalidateGeneration(generation, "frame_too_large")
                 return
             }
@@ -285,7 +325,7 @@ class RelayDeviceConnectionManager(
                 is SecureRelayChannel.Inbound.Event -> {
                     MobileDiagnostics.info("Remote", "event_received generation=$generation type=${inbound.event.eventType}")
                     if (generationState.isCurrent(generation) && this@RelayDeviceConnectionManager.webSocket === webSocket) {
-                        pendingReplay.live(inbound.event) { orderedEvents.trySend(it) }
+                        pendingReplay.live(inbound.event) { orderedEvents.trySend(it.copy(sourceVersion = binding.bindingVersion)) }
                     }
                 }
                 else -> Unit

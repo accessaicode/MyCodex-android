@@ -5,7 +5,7 @@ import java.nio.charset.StandardCharsets
 import java.util.Base64
 
 class DevicePreferencesStore(context: Context) {
-    private val preferences = context.getSharedPreferences("managed_devices", Context.MODE_PRIVATE)
+    private val preferences = context.getSharedPreferences("official_cloud_devices_v2", Context.MODE_PRIVATE)
 
     fun load(): DeviceStoreSnapshot {
         val devices = preferences.getString(KEY_DEVICES, null)
@@ -27,14 +27,10 @@ class DevicePreferencesStore(context: Context) {
         )
     }
 
-    fun saveBinding(binding: DeviceBinding) {
-        save(DeviceRegistry(load()).addBinding(binding, System.currentTimeMillis()))
-    }
-
     companion object {
         private const val KEY_DEVICES = "devices"
         private const val KEY_CURRENT_DEVICE_ID = "current_device_id"
-        private const val SCHEMA_VERSION = "secure-v1"
+        private const val SCHEMA_VERSION = "cloud-v2"
         private const val FIELD_COUNT = 19
 
         internal fun serializeDeviceForStorage(device: ManagedDevice): String {
@@ -75,7 +71,7 @@ class DevicePreferencesStore(context: Context) {
                     relaySigningKeyFingerprint = decodeRequired(parts[3]),
                     certificateSha256 = decodeRequired(parts[4])
                         .takeIf { it.isNotEmpty() }
-                        ?.let { requireNotNull(RelayCertificatePinning.normalizeSha256(it)) },
+                        ?.let { requireNotNull(normalizeSha256(it)) },
                     tenantId = decodeRequired(parts[5]),
                     hostId = decodeRequired(parts[6]),
                     hostName = decodeRequired(parts[7]).takeIf { it.isNotEmpty() },
@@ -95,6 +91,13 @@ class DevicePreferencesStore(context: Context) {
                 )
             } catch (_: RuntimeException) {
                 null
+            }
+        }
+
+        private fun normalizeSha256(value: String): String? {
+            val normalized = value.trim().lowercase()
+            return normalized.takeIf {
+                it.length == 64 && it.all { character -> character in '0'..'9' || character in 'a'..'f' }
             }
         }
 
