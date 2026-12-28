@@ -4,7 +4,7 @@
 
 Please do not disclose vulnerabilities in public issues, discussions, or pull requests.
 
-Report them privately through **Security → Report a vulnerability** in this repository and include, where possible:
+Use the [private vulnerability report form](https://github.com/accessaicode/MyCodex-android/security/advisories/new). Where possible, include the following details.
 
 - The affected app version and Android version
 - Steps to reproduce and the impact
@@ -14,11 +14,10 @@ Reports are acknowledged and assessed as soon as possible; details are published
 
 ## Scope
 
-This repository contains only the Android client. Report issues in the other components to their repositories:
+Use the private forms below for other components.
 
-- [MyCodex](https://github.com/jintonglu6688/MyCodex) (Windows client and remote host)
-- [MyCodex-relay](https://github.com/jintonglu6688/MyCodex-relay)
-- [MyCodex-auth-host](https://github.com/jintonglu6688/MyCodex-auth-host)
+- [Windows client, mobile connection service and cloud sync](https://github.com/accessaicode/MyCodex/security/advisories/new)
+- [MyCodex Auth Host](https://github.com/accessaicode/MyCodex-auth-host/security/advisories/new)
 
 ## Supported versions
 

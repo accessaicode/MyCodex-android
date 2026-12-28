@@ -19,7 +19,7 @@ import java.net.URI
 internal class AndroidUpdateController(
     private val context: Context,
     private val scope: CoroutineScope,
-    manifestUrl: String,
+    private val manifestUrl: String,
     private val store: UpdateStateStore = AndroidUpdateStore(context),
     private val inspector: UpdateApkInspector = AndroidApkInspector(context),
     transport: UpdateHttpTransport = OkHttpUpdateTransport(),
@@ -33,7 +33,7 @@ internal class AndroidUpdateController(
     private val cacheRoot = File(context.cacheDir, "updates")
     private val repository = AndroidUpdateRepository(URI(manifestUrl), parser, transport, cacheRoot, ioDispatcher)
     private val _state = MutableStateFlow(
-        AndroidUpdateUiState(installed = inspector.installedVersion()),
+        inspector.installedVersion().let { AndroidUpdateUiState(installed = it, lastResult = store.lastResult(it.versionCode)) },
     )
     val state: StateFlow<AndroidUpdateUiState> = _state.asStateFlow()
     private var operation: Job? = null
@@ -52,6 +52,7 @@ internal class AndroidUpdateController(
 
     fun setForeground(value: Boolean) {
         foreground = value
+        if (value) resumeRequestedHandoff()
         maybeShowUpdatePrompt()
     }
 
@@ -61,6 +62,7 @@ internal class AndroidUpdateController(
     }
 
     fun startAutomaticCheck() {
+        if (manifestUrl.isEmpty()) return
         val now = clock()
         val last = store.lastAutomaticCheckAttemptAt
         if (!automaticCheckDue(now, last)) return
@@ -72,6 +74,7 @@ internal class AndroidUpdateController(
     }
 
     fun checkManually() {
+        if (manifestUrl.isEmpty()) { recordResult("开发版本不提供在线更新"); return }
         if (restoringVerifiedPackage) {
             pendingAutomaticCheck = false
             pendingManualPrompt = true
@@ -89,7 +92,6 @@ internal class AndroidUpdateController(
             AndroidUpdatePhase.PreparingInstallationHandoff,
             AndroidUpdatePhase.AwaitingInstaller,
             -> showToast("更新正在处理中")
-            AndroidUpdatePhase.UpdateAvailable,
             AndroidUpdatePhase.ReadyToInstall,
             AndroidUpdatePhase.InstallAuthorizationRequired,
             -> showAvailablePrompt()
@@ -108,6 +110,7 @@ internal class AndroidUpdateController(
 
     fun deferPrompt() {
         markPromptHandled()
+        store.clearHandoffRequest()
         update { it.copy(updatePromptVisible = false) }
     }
 
@@ -116,6 +119,8 @@ internal class AndroidUpdateController(
         update { it.copy(updatePromptVisible = false) }
         if (operation?.isActive == true) return
         val manifest = _state.value.manifest ?: return
+        store.saveResult(_state.value.installed.versionCode, null)
+        update { it.copy(lastResult = null) }
         val cached = cachedFileFor(manifest.identity)
         if (cached != null) {
             verifyCachedAndHandOff(cached, manifest)
@@ -134,11 +139,11 @@ internal class AndroidUpdateController(
                 verifyCachedAndHandOff(cached, manifest)
             } else {
                 update { it.copy(phase = AndroidUpdatePhase.UpdateAvailable) }
-                showToast("更新包已被清理，请重新更新")
+                recordResult("更新包已被清理，请重新更新")
             }
         } else {
             update { it.copy(phase = AndroidUpdatePhase.ReadyToInstall) }
-            showToast("未允许安装更新，可以稍后重试")
+            recordResult("未允许安装更新，可以稍后重试")
         }
     }
 
@@ -159,7 +164,7 @@ internal class AndroidUpdateController(
                     ApkVerificationResult.Valid -> {
                         val final = repository.promote(part, manifest)
                         store.saveVerified(manifest.identity, final.relativeTo(cacheRoot).path)
-                        handOffVerifiedPackage(final)
+                        handOffVerifiedPackage(final, manifest)
                     }
                     is ApkVerificationResult.Invalid -> verificationFailed(part, result.category)
                 }
@@ -171,7 +176,7 @@ internal class AndroidUpdateController(
                 repository.deleteCached(part)
                 MobileDiagnostics.warn("Update", "download_failed category=${error.safeCategory()}")
                 update { it.copy(phase = AndroidUpdatePhase.UpdateAvailable) }
-                showToast("下载更新失败，请重试")
+                recordResult("下载更新失败，请重试")
             } finally {
                 operation = null
             }
@@ -188,14 +193,23 @@ internal class AndroidUpdateController(
                 ApkVerificationResult.Invalid(error.safeCategory())
             }
             when (verification) {
-                ApkVerificationResult.Valid -> handOffVerifiedPackage(file)
+                ApkVerificationResult.Valid -> handOffVerifiedPackage(file, manifest)
                 is ApkVerificationResult.Invalid -> verificationFailed(file, verification.category)
             }
             operation = null
         }
     }
 
-    private fun handOffVerifiedPackage(file: File) {
+    private fun handOffVerifiedPackage(file: File, manifest: AndroidUpdateManifest) {
+        if (!foreground) {
+            // Android 10+ silently drops activity starts from the background. Keep the verified package and continue
+            // this explicit request (re-verify, authorize, hand off) when the app is in the foreground again. The
+            // request is persisted so that it also survives the process being killed while in the background.
+            store.saveHandoffRequest(UpdateHandoffRequest(manifest.identity, clock()))
+            update { it.copy(phase = AndroidUpdatePhase.ReadyToInstall) }
+            return
+        }
+        store.clearHandoffRequest()
         if (!installer.canRequestPackageInstalls()) {
             update { it.copy(phase = AndroidUpdatePhase.InstallAuthorizationRequired) }
             openInstallAuthorization()
@@ -208,8 +222,36 @@ internal class AndroidUpdateController(
         } catch (error: Exception) {
             MobileDiagnostics.warn("Update", "install_handoff_failed category=${error.safeCategory()}")
             update { it.copy(phase = AndroidUpdatePhase.ReadyToInstall) }
-            showToast("无法打开安装程序，请稍后重试")
+            recordResult("无法打开安装程序，请稍后重试")
         }
+    }
+
+    /**
+     * Continues an explicit "立即更新" request that was deferred because the app was in the background. It runs on
+     * the first foreground moment without another update operation: [setForeground], the end of startup
+     * re-validation and the end of a check all call it. A request is used at most once and expires after one
+     * automatic-check interval. Returns whether the request produced a result (hand-off started or a message shown).
+     */
+    private fun resumeRequestedHandoff(): Boolean {
+        val requested = store.loadHandoffRequest() ?: return false
+        if (!foreground || restoringVerifiedPackage || operation?.isActive == true) return false
+        store.clearHandoffRequest()
+        val manifest = _state.value.manifest
+        val phase = _state.value.phase
+        if (manifest == null || manifest.identity != requested.identity) return false
+        if (clock() - requested.requestedAt !in 0 until HANDOFF_REQUEST_TTL_MS) return false
+        if (phase != AndroidUpdatePhase.ReadyToInstall && phase != AndroidUpdatePhase.UpdateAvailable) return false
+        update { it.copy(updatePromptVisible = false) }
+        val cached = cachedFileFor(manifest.identity)
+        if (cached != null) {
+            verifyCachedAndHandOff(cached, manifest)
+        } else {
+            // Android may purge the cache while the process is gone; tell the user instead of dropping the request.
+            store.clearVerified()
+            update { it.copy(phase = AndroidUpdatePhase.UpdateAvailable) }
+            recordResult("更新包已被清理，请重新更新")
+        }
+        return true
     }
 
     private fun openInstallAuthorization() {
@@ -218,7 +260,7 @@ internal class AndroidUpdateController(
         } catch (error: Exception) {
             MobileDiagnostics.warn("Update", "install_authorization_unavailable category=${error.safeCategory()}")
             update { it.copy(phase = AndroidUpdatePhase.ReadyToInstall) }
-            showToast("无法打开安装授权设置，请稍后重试")
+            recordResult("无法打开安装授权设置，请稍后重试")
         }
     }
 
@@ -235,15 +277,19 @@ internal class AndroidUpdateController(
                     manifest = null,
                 )
             }
-            showToast("更新安装完成")
+            recordResult("更新安装完成")
         } else {
             update { it.copy(phase = AndroidUpdatePhase.ReadyToInstall, installed = installed) }
-            showToast("安装未完成，可以稍后重试")
+            recordResult("安装未完成，可以稍后重试")
         }
     }
 
     private fun startCheck(origin: UpdateCheckOrigin, now: Long) {
         if (operation?.isActive == true) return
+        val phaseOnFailure = _state.value.phase.takeIf {
+            _state.value.manifest != null &&
+                (it == AndroidUpdatePhase.UpdateAvailable || it == AndroidUpdatePhase.ReadyToInstall)
+        } ?: AndroidUpdatePhase.Idle
         activeCheckOrigin = origin
         update {
             it.copy(
@@ -265,26 +311,28 @@ internal class AndroidUpdateController(
                     ManifestCheckResult.UpToDate -> {
                         clearPersistedAvailableUpdate()
                         update { it.copy(phase = AndroidUpdatePhase.UpToDate, manifest = null) }
-                        if (finalOrigin == UpdateCheckOrigin.Manual) {
-                            showToast("当前已是最新版本 ${_state.value.installed.versionName}")
-                        }
+                        recordResult("当前已是最新版本 ${_state.value.installed.versionName}", finalOrigin == UpdateCheckOrigin.Manual)
                     }
                     is ManifestCheckResult.Incompatible -> {
                         clearPersistedAvailableUpdate()
                         update { it.copy(phase = AndroidUpdatePhase.Incompatible, manifest = null) }
-                        if (finalOrigin == UpdateCheckOrigin.Manual) showToast("当前设备不支持此版本")
+                        recordResult("当前设备不支持此版本", finalOrigin == UpdateCheckOrigin.Manual)
                     }
                     is ManifestCheckResult.Available -> acceptAvailable(manifest, finalOrigin)
                 }
             } catch (error: Exception) {
                 val finalOrigin = activeCheckOrigin ?: origin
                 MobileDiagnostics.warn("Update", "check_failed category=${error.safeCategory()}")
-                update { it.copy(phase = AndroidUpdatePhase.Idle, updatePromptVisible = false) }
-                if (finalOrigin == UpdateCheckOrigin.Manual) showToast("检查更新失败，请重试")
+                // The retained update was not confirmed in this attempt window, so a failed (silent) automatic check
+                // must not open the dialog for it. The user can still reopen it with "检查更新".
+                if (phaseOnFailure != AndroidUpdatePhase.Idle) markPromptHandled()
+                update { it.copy(phase = phaseOnFailure, updatePromptVisible = false) }
+                recordResult("检查更新失败，请重试", finalOrigin == UpdateCheckOrigin.Manual)
             } finally {
                 activeCheckOrigin = null
                 operation = null
             }
+            resumeRequestedHandoff()
         }
     }
 
@@ -292,6 +340,7 @@ internal class AndroidUpdateController(
         store.lastKnownManifestJson = manifest.sourceJson
         val verified = store.loadVerified()
         val verifiedIsReady = verified?.first == manifest.identity && cachedFile(verified.second)?.isFile == true
+        recordResult(if (verifiedIsReady) "安装包已就绪" else "发现新版本 ${manifest.app.versionName}", notify = false)
         update {
             it.copy(
                 phase = if (verifiedIsReady) AndroidUpdatePhase.ReadyToInstall else AndroidUpdatePhase.UpdateAvailable,
@@ -337,7 +386,9 @@ internal class AndroidUpdateController(
         if (verified != null && installed.versionCode >= verified.first.versionCode) {
             cachedFile(verified.second)?.delete()
             store.clearVerified()
+            store.clearHandoffRequest()
             store.lastKnownManifestJson = null
+            recordResult("当前已安装版本 ${installed.versionName}", notify = false)
             return
         }
         val manifest = store.lastKnownManifestJson?.let { raw ->
@@ -346,11 +397,12 @@ internal class AndroidUpdateController(
         if (manifest == null || selectManifest(manifest, installed, deviceApi) !is ManifestCheckResult.Available) {
             verified?.let { cachedFile(it.second)?.delete() }
             store.clearVerified()
+            store.clearHandoffRequest()
             store.lastKnownManifestJson = null
             return
         }
         update { it.copy(installed = installed, manifest = manifest, phase = AndroidUpdatePhase.UpdateAvailable) }
-        if (verified?.first == manifest.identity) revalidateCached(restoring = true)
+        if (verified?.first == manifest.identity) revalidateCached(restoring = true) else store.clearHandoffRequest()
     }
 
     private fun revalidateCached(restoring: Boolean) {
@@ -358,6 +410,7 @@ internal class AndroidUpdateController(
         if (operation?.isActive == true) return
         val file = cachedFileFor(manifest.identity)
         if (file == null) {
+            store.clearVerified()
             update { it.copy(phase = AndroidUpdatePhase.UpdateAvailable) }
             return
         }
@@ -375,12 +428,17 @@ internal class AndroidUpdateController(
                 if (restoring) {
                     restoringVerifiedPackage = false
                     operation = null
-                    if (pendingManualPrompt) {
-                        pendingManualPrompt = false
-                        showAvailablePrompt()
-                    } else if (pendingAutomaticCheck) {
-                        pendingAutomaticCheck = false
-                        startAutomaticCheck()
+                    val manualPending = pendingManualPrompt
+                    val automaticPending = pendingAutomaticCheck
+                    pendingManualPrompt = false
+                    pendingAutomaticCheck = false
+                    when {
+                        // A deferred "立即更新" request outranks a check made while the cache was re-validated.
+                        resumeRequestedHandoff() -> Unit
+                        // No "正在检查更新" toast here: it would replace a verification-failure toast before it shows.
+                        manualPending && _state.value.phase == AndroidUpdatePhase.ReadyToInstall -> showAvailablePrompt()
+                        manualPending -> startCheck(UpdateCheckOrigin.Manual, clock())
+                        automaticPending -> startAutomaticCheck()
                     }
                 }
             }
@@ -390,9 +448,10 @@ internal class AndroidUpdateController(
     private fun verificationFailed(file: File?, category: String) {
         repository.deleteCached(file)
         store.clearVerified()
+        store.clearHandoffRequest()
         MobileDiagnostics.warn("Update", "verification_failed category=$category")
         update { it.copy(phase = AndroidUpdatePhase.UpdateAvailable) }
-        showToast("更新包验证失败，请重新更新")
+        recordResult("更新包验证失败，请重新更新")
     }
 
     private fun invalidateDifferentCache(identity: UpdatePackageIdentity) {
@@ -400,6 +459,7 @@ internal class AndroidUpdateController(
         if (saved.first != identity) {
             cachedFile(saved.second)?.delete()
             store.clearVerified()
+            store.clearHandoffRequest()
         }
     }
 
@@ -407,6 +467,7 @@ internal class AndroidUpdateController(
         store.lastKnownManifestJson = null
         store.loadVerified()?.let { cachedFile(it.second)?.delete() }
         store.clearVerified()
+        store.clearHandoffRequest()
     }
 
     private fun cachedFileFor(identity: UpdatePackageIdentity): File? {
@@ -425,12 +486,19 @@ internal class AndroidUpdateController(
         update { it.copy(toastMessage = toast) }
     }
 
+    private fun recordResult(message: String, notify: Boolean = true) {
+        store.saveResult(_state.value.installed.versionCode, message)
+        update { it.copy(lastResult = message) }
+        if (notify) showToast(message)
+    }
+
     private inline fun update(block: (AndroidUpdateUiState) -> AndroidUpdateUiState) {
         _state.value = block(_state.value)
     }
 
     companion object {
         internal const val AUTOMATIC_INTERVAL_MS = 24L * 60L * 60L * 1000L
+        internal const val HANDOFF_REQUEST_TTL_MS = AUTOMATIC_INTERVAL_MS
     }
 }
 

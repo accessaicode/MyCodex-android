@@ -61,9 +61,9 @@ fun JSONObject.toRemoteToolInputRequest(): RemoteToolInputRequest {
                 add(
                     RemoteToolInputQuestion(
                         id = id,
-                        header = item.remoteOptionalString("header"),
-                        question = item.optString("question").ifBlank { item.optString("header") }.ifBlank { "请输入" },
-                        description = item.remoteOptionalString("description"),
+                        header = item.optionalString("header"),
+                        question = item.optionalString("question") ?: item.optionalString("header") ?: "请输入",
+                        description = item.optionalString("description"),
                         isOther = item.optBoolean("isOther", false),
                         isSecret = item.optBoolean("isSecret", false),
                         options = item.optJSONArray("options").toRemoteToolInputOptions(),
@@ -75,10 +75,11 @@ fun JSONObject.toRemoteToolInputRequest(): RemoteToolInputRequest {
 
     return RemoteToolInputRequest(
         requestId = optString("requestId").trim(),
-        sessionId = remoteOptionalString("sessionId"),
-        title = optString("title").ifBlank { "计划模式" },
-        headerText = remoteOptionalString("headerText"),
-        detailsText = remoteOptionalString("detailsText"),
+        sessionId = optionalString("sessionId"),
+        title = (opt("title") as? String)?.takeIf { it.isNotBlank() }
+            ?: if (optString("kind") == "async") "待回答问题" else "计划模式",
+        headerText = optionalString("headerText"),
+        detailsText = optionalString("detailsText"),
         questions = questions,
         isAsync = optString("kind") == "async",
     )
@@ -92,21 +93,13 @@ private fun org.json.JSONArray?.toRemoteToolInputOptions(): List<RemoteToolInput
     return buildList {
         for (index in 0 until length()) {
             val item = optJSONObject(index) ?: continue
-            val value = item.optString("value").ifBlank { item.optString("label") }.trim()
-            val label = item.optString("label").ifBlank { value }.trim()
+            val value = (item.optionalString("value") ?: item.optionalString("label")).orEmpty().trim()
+            val label = (item.optionalString("label") ?: value).trim()
             if (label.isBlank() && value.isBlank()) {
                 continue
             }
 
-            add(RemoteToolInputOption(label.ifBlank { value }, value.ifBlank { label }, item.remoteOptionalString("description")))
+            add(RemoteToolInputOption(label.ifBlank { value }, value.ifBlank { label }, item.optionalString("description")))
         }
     }
-}
-
-private fun JSONObject.remoteOptionalString(key: String): String? {
-    if (!has(key) || isNull(key)) {
-        return null
-    }
-
-    return optString(key).takeUnless { it.isBlank() || it.equals("null", ignoreCase = true) }
 }

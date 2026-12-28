@@ -3,6 +3,11 @@ param(
     [string]$ReleaseNotesZhCn,
     [string]$ReleaseNotesEnUs,
     [string]$Token,
+    # SHA-256 fingerprint of the official release signing certificate (hex, colons optional). Optional: defaults to
+    # MYCODEX_ANDROID_RELEASE_CERT_SHA256, then to the registered official certificate; any value must match the latter.
+    [string]$ExpectedCertificateSha256,
+    # Allows a release APK whose cloud API origin is not https://api.mycodex.zdyi.net (Gradle and manifest checks).
+    [switch]$AllowNonProductionCloudOrigin,
     [switch]$PrepareOnly,
     [switch]$SkipBuild
 )
@@ -12,6 +17,14 @@ $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 $remotes = @(& git -C $repoRoot remote 2>$null)
 if ($remotes -contains "gitcode") { throw "Refusing to run while the Android source repository has a gitcode remote." }
 if ([string]::IsNullOrWhiteSpace($ReleaseNotesZhCn)) { throw "Stable releases require Chinese release notes." }
+# The public certificate pin is documented in docs/android-online-update-requirements.md.
+# A supplied fingerprint must match this pin.
+$officialCertificateSha256 = "a676faf63c3216406bab7727cbb82a6cd1e72b247496c99e5d2ad31623fff855"
+if ([string]::IsNullOrWhiteSpace($ExpectedCertificateSha256)) { $ExpectedCertificateSha256 = $env:MYCODEX_ANDROID_RELEASE_CERT_SHA256 }
+if ([string]::IsNullOrWhiteSpace($ExpectedCertificateSha256)) { $ExpectedCertificateSha256 = $officialCertificateSha256 }
+if (($ExpectedCertificateSha256 -replace '[\s:]', '').ToLowerInvariant() -ne $officialCertificateSha256) {
+    throw "The expected signing certificate SHA-256 does not match the registered official release certificate."
+}
 
 $properties = @{}
 Get-Content -LiteralPath (Join-Path $repoRoot "version.properties") -Encoding UTF8 | ForEach-Object {
@@ -30,14 +43,63 @@ $artifactDir = Join-Path $repoRoot "artifacts\update"
 $versionedApk = Join-Path $artifactDir $assetName
 $manifestPath = Join-Path $artifactDir "android-stable.json"
 $apiBase = "https://api.gitcode.com/api/v5/repos/gcw_SpGZ48lW/mycodex-updates"
+$publicRepository = "https://gitcode.com/gcw_SpGZ48lW/mycodex-updates.git"
 $packageBaseUrl = "$apiBase/releases/$releaseTag/attach_files/"
 $publicApk = "$packageBaseUrl$assetName/download"
+$pointerTag = "updates-android-stable"
+$manifestUrl = "$apiBase/releases/$pointerTag/attach_files/android-stable.json/download"
+$gradleArguments = @("-p", $repoRoot, "assembleRelease")
+if ($AllowNonProductionCloudOrigin) { $gradleArguments += "-PmycodexAllowNonProductionApiOrigin=true" }
 [IO.Directory]::CreateDirectory($artifactDir) | Out-Null
 
 function Test-PublicTag([string]$Tag) {
-    $text = (& git ls-remote --tags https://gitcode.com/gcw_SpGZ48lW/mycodex-updates.git "refs/tags/$Tag" | Out-String).Trim()
+    $text = (& git ls-remote --tags $publicRepository "refs/tags/$Tag" | Out-String).Trim()
     if ($LASTEXITCODE -ne 0) { throw "Unable to query the GitCode release tag." }
     return -not [string]::IsNullOrWhiteSpace($text)
+}
+# Every public build needs a unique versionCode that is higher than every versionCode already released,
+# including release tags whose publication stopped before the stable pointer moved.
+function Assert-VersionCodeIsUnpublished {
+    $lines = @(& git ls-remote --tags $publicRepository "refs/tags/android-v*")
+    if ($LASTEXITCODE -ne 0) { throw "Unable to list the GitCode Android release tags." }
+    foreach ($line in $lines) {
+        if ($line -notmatch '\trefs/tags/(android-v[^\s^]+-c([1-9][0-9]*))(?:\^\{\})?$') { continue }
+        $tag = $matches[1]
+        $publishedCode = [long]$matches[2]
+        if ($publishedCode -eq $versionCode -and $tag -cne $releaseTag) {
+            throw "versionCode $versionCode is already used by release tag $tag; increase versionCode."
+        }
+        if ($publishedCode -gt $versionCode) {
+            throw "A higher versionCode $publishedCode is already published as $tag; increase versionCode."
+        }
+    }
+}
+# Returns $true when the live stable pointer already serves exactly this APK (a retried publication).
+function Test-LiveStableManifest([string]$CandidateSha256) {
+    if (-not (Test-PublicTag $pointerTag)) { return $false }
+    $live = $null
+    try {
+        $live = Invoke-RestMethod -Uri $manifestUrl -TimeoutSec 120
+        if ($live -is [string]) { $live = $live | ConvertFrom-Json }
+    } catch {
+        $status = 0
+        try { $status = [int]$_.Exception.Response.StatusCode } catch { $status = 0 }
+        if ($status -ne 404) { throw "Unable to read the live Android stable manifest; refusing to publish." }
+        Write-Warning "The stable pointer has no manifest attachment; relying on the release tag check."
+        return $false
+    }
+    $liveCode = 0L
+    if ($live.channel -ne "stable" -or -not [long]::TryParse([string]$live.app.versionCode, [ref]$liveCode) -or $liveCode -le 0) {
+        throw "The live Android stable manifest is invalid; refusing to publish."
+    }
+    if ($liveCode -gt $versionCode) {
+        throw "The live stable versionCode $liveCode is higher than $versionCode; increase versionCode."
+    }
+    if ($liveCode -lt $versionCode) { return $false }
+    if ([string]$live.app.asset.fileName -cne $assetName -or [string]$live.app.asset.sha256 -cne $CandidateSha256) {
+        throw "versionCode $versionCode is already live with a different APK; increase versionCode."
+    }
+    return $true
 }
 function Confirm-PublicAsset([string]$Url, [string]$ExpectedPath) {
     $temporary = [IO.Path]::GetTempFileName()
@@ -60,7 +122,7 @@ function Confirm-PublicAsset([string]$Url, [string]$ExpectedPath) {
 
 if ($PrepareOnly) {
     if (-not $SkipBuild) {
-        & (Join-Path $repoRoot "gradlew.bat") -p $repoRoot assembleRelease
+        & (Join-Path $repoRoot "gradlew.bat") @gradleArguments
         if ($LASTEXITCODE -ne 0) { throw "Android stable release build failed." }
     }
     $builtApk = Join-Path $repoRoot "app\build\outputs\apk\release\app-release.apk"
@@ -71,8 +133,9 @@ if ($PrepareOnly) {
     if (-not [string]::IsNullOrWhiteSpace($worktreeStatus)) { throw "Live publication requires a clean working tree." }
     if ([string]::IsNullOrWhiteSpace($Token)) { $Token = $env:GITCODE_TOKEN }
     if ([string]::IsNullOrWhiteSpace($Token)) { throw "GitCode token is required for live publication." }
+    Assert-VersionCodeIsUnpublished
     if (-not $SkipBuild) {
-        & (Join-Path $repoRoot "gradlew.bat") -p $repoRoot assembleRelease
+        & (Join-Path $repoRoot "gradlew.bat") @gradleArguments
         if ($LASTEXITCODE -ne 0) { throw "Android stable release build failed." }
     }
     $builtApk = Join-Path $repoRoot "app\build\outputs\apk\release\app-release.apk"
@@ -82,7 +145,8 @@ if ($PrepareOnly) {
 
 & (Join-Path $repoRoot "tools\update\New-MyCodexAndroidUpdateManifest.ps1") `
     -ApkPath $versionedApk -PackageBaseUrl $packageBaseUrl `
-    -ReleaseNotesZhCn $ReleaseNotesZhCn -ReleaseNotesEnUs $ReleaseNotesEnUs -OutputPath $manifestPath
+    -ReleaseNotesZhCn $ReleaseNotesZhCn -ReleaseNotesEnUs $ReleaseNotesEnUs -OutputPath $manifestPath `
+    -ExpectedCertificateSha256 $ExpectedCertificateSha256 -AllowNonProductionCloudOrigin:$AllowNonProductionCloudOrigin
 if ($LASTEXITCODE -ne 0) { throw "Manifest generation failed." }
 
 if ($PrepareOnly) {
@@ -125,8 +189,15 @@ function Send-Asset([string]$Tag, [string]$Path) {
 function Remove-Pointer([string]$Tag) {
     if (-not (Test-PublicTag $Tag)) { return }
     $askPass = Join-Path $env:TEMP "mycodex-gitcode-askpass-$PID.cmd"
+    # Git passes the whole prompt, such as "Username for 'https://gitcode.com': ", as one quoted argument.
+    $askPassScript = @(
+        '@echo off',
+        'setlocal',
+        'set "MYCODEX_ASKPASS_PROMPT=%~1"',
+        'if /I "%MYCODEX_ASKPASS_PROMPT:~0,8%"=="Username" (echo gcw_SpGZ48lW) else (echo %GITCODE_TOKEN%)'
+    ) -join "`r`n"
     try {
-        [IO.File]::WriteAllText($askPass, "@echo off`r`nif /I `%1==Username (echo gcw_SpGZ48lW) else (echo %GITCODE_TOKEN%)`r`n", [Text.Encoding]::ASCII)
+        [IO.File]::WriteAllText($askPass, $askPassScript + "`r`n", [Text.Encoding]::ASCII)
         $oldAsk = $env:GIT_ASKPASS; $oldPrompt = $env:GIT_TERMINAL_PROMPT; $oldToken = $env:GITCODE_TOKEN
         $env:GIT_ASKPASS = $askPass; $env:GIT_TERMINAL_PROMPT = "0"; $env:GITCODE_TOKEN = $Token
         & git -c credential.helper= push https://gitcode.com/gcw_SpGZ48lW/mycodex-updates.git ":refs/tags/$Tag"
@@ -137,6 +208,8 @@ function Remove-Pointer([string]$Tag) {
     }
 }
 
+Assert-VersionCodeIsUnpublished
+$alreadyLive = Test-LiveStableManifest (Get-FileHash -LiteralPath $versionedApk -Algorithm SHA256).Hash.ToLowerInvariant()
 $releaseExists = Test-PublicTag $releaseTag
 if ($releaseExists) {
     Confirm-PublicAsset $publicApk $versionedApk
@@ -146,11 +219,13 @@ if ($releaseExists) {
     Confirm-PublicAsset $publicApk $versionedApk
 }
 
-$pointerTag = "updates-android-stable"
-Remove-Pointer $pointerTag
-New-Release $pointerTag "Android stable update manifest" "MyCodex Android stable update pointer."
-Send-Asset $pointerTag $manifestPath
-$manifestUrl = "$apiBase/releases/$pointerTag/attach_files/android-stable.json/download"
+if ($alreadyLive) {
+    Write-Host "The stable pointer already serves this APK for $releaseTag; verifying without replacing it."
+} else {
+    Remove-Pointer $pointerTag
+    New-Release $pointerTag "Android stable update manifest" "MyCodex Android stable update pointer."
+    Send-Asset $pointerTag $manifestPath
+}
 try {
     $published = Invoke-RestMethod -Uri $manifestUrl -TimeoutSec 120
 } catch {

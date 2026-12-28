@@ -1,0 +1,218 @@
+package com.mycodex.mobile.coding
+
+import android.view.View
+import android.view.ViewGroup
+import android.widget.TextView
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsNodeInteraction
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.unit.dp
+import androidx.test.platform.app.InstrumentationRegistry
+import com.mycodex.mobile.NativeControlsTestActivity
+import com.mycodex.mobile.relay.RemoteCommandGateway
+import com.mycodex.mobile.relay.RemoteCommandPayload
+import com.mycodex.mobile.relay.RemoteEventPayload
+import com.mycodex.mobile.relay.RemoteEventSource
+import kotlinx.coroutines.flow.MutableSharedFlow
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+
+/** The newest reply opens unfolded and can be taller than the screen, so "the bottom" is its end and not its top. */
+class CodingLongReplyTest {
+    @get:Rule val compose = createAndroidComposeRule<NativeControlsTestActivity>()
+
+    private val replies = linkedMapOf("first" to lines(200))
+    private val remote = object : RemoteCommandGateway, RemoteEventSource {
+        override val remoteEvents = MutableSharedFlow<RemoteEventPayload>(extraBufferCapacity = 8)
+        override suspend fun sendCommand(command: RemoteCommandPayload): RemoteEventPayload {
+            if (command.commandType == "host.capabilities.get") {
+                return RemoteEventPayload(command.requestId, null, "host.capabilities.result",
+                    JSONObject().put("capabilities", JSONArray().put("conversation.messages.pagination.v1")))
+            }
+            check(command.commandType == "coding.messages.list")
+            val messages = JSONArray().put(JSONObject().put("id", "question").put("role", "user").put("content", "问题"))
+            replies.forEach { (id, text) -> messages.put(JSONObject().put("id", id).put("role", "assistant").put("content", text)) }
+            return RemoteEventPayload(command.requestId, null, "coding.messages.list.result",
+                JSONObject().put("messages", messages).put("tailConnected", true).put("generating", false))
+        }
+    }
+
+    @Test fun opensFollowsAndReturnsToTheEndButLeavesAReaderWhoScrolledUpAlone() {
+        open()
+        assertAtEnd()
+        assertUnfolded("first")
+
+        // The reply grows while the reader is at its end.
+        replies["first"] = lines(260)
+        announceChange()
+        assertAtEnd()
+
+        list().performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, -3000f) }
+        compose.waitForIdle()
+        val readingPosition = scrollPosition()
+        replies["first"] = lines(300)
+        announceChange()
+        assertEquals(readingPosition, scrollPosition())
+
+        compose.onNodeWithTag("coding_message_list_bottom").performClick()
+        assertAtEnd()
+    }
+
+    @Test fun aReplyStaysUnfoldedWhenANewerOneArrivesAndTheReadersOwnChoiceWins() {
+        open()
+        replies["second"] = lines(200)
+        announceChange()
+        assertUnfolded("second")
+        list().performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, -100_000f) }
+        assertUnfolded("first")
+
+        compose.runOnIdle { assertTrue(row("first").performClick()) }
+        compose.waitForIdle()
+        compose.runOnIdle { assertEquals(12, body("first").maxLines) }
+        announceChange()
+        compose.runOnIdle { assertEquals(12, body("first").maxLines) }
+    }
+
+    @Test fun leavingInTheMiddleOfAReplyAndReturningAfterANewerOneKeepsThePlaceAndTheFolds() {
+        replies["log"] = lines(100)
+        replies["other"] = lines(100)
+        open()
+        list().performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, -100_000f) }
+        compose.runOnIdle { assertTrue(row("first").performClick()) }
+        list().performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 4000f) }
+        compose.waitForIdle()
+        val reading = draft.readingMessageId to draft.readingOffset
+        assertEquals("first", reading.first)
+        assertTrue(reading.second > 0)
+
+        leaveAndReturn { replies["second"] = lines(200) }
+        assertEquals(reading, draft.readingMessageId to draft.readingOffset)
+        assertUnfolded("first")
+
+        // A folded message at the top stays folded, so what is read below it stays on screen.
+        compose.runOnIdle { assertTrue(row("first").performClick()) }
+        list().performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, -100_000f) }
+        list().performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 300f) }
+        compose.waitForIdle()
+        val foldedReading = draft.readingMessageId to draft.readingOffset
+        leaveAndReturn { replies["third"] = lines(200) }
+        assertEquals(foldedReading, draft.readingMessageId to draft.readingOffset)
+        compose.runOnIdle { assertEquals(12, body("first").maxLines) }
+    }
+
+    @Test fun aTapThatStopsTheListWhileItFollowsKeepsItWhereItStopped() {
+        replies.clear()
+        repeat(30) { replies["m$it"] = "短消息 $it" }
+        open("m29")
+        assertAtEnd()
+
+        compose.mainClock.autoAdvance = false
+        repeat(20) { replies["n$it"] = "新消息 $it" }
+        val start = scrollPosition()
+        compose.runOnUiThread { emitChange() }
+        repeat(120) {
+            if (scrollPosition() <= start + 300f) {
+                InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+                compose.mainClock.advanceTimeByFrame()
+            }
+        }
+        list().performTouchInput { down(center) }
+        repeat(2) { compose.mainClock.advanceTimeByFrame() }
+        list().performTouchInput { up() }
+        compose.mainClock.autoAdvance = true
+        compose.waitForIdle()
+        val stopped = scrollPosition()
+        assertTrue(stopped > start)
+        assertTrue(stopped < scrollEnd())
+
+        replies["last"] = "最后"
+        announceChange()
+        assertEquals(stopped, scrollPosition())
+    }
+
+    @Test fun theKeyboardKeepsAReaderAtTheEndThereAndDoesNotMoveAnotherOne() {
+        open()
+        compose.runOnIdle { keyboardHeight = 300 }
+        assertAtEnd()
+        replies["first"] = lines(260)
+        announceChange()
+        assertAtEnd()
+
+        compose.runOnIdle { keyboardHeight = 0 }
+        assertAtEnd()
+        list().performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, -3000f) }
+        compose.waitForIdle()
+        val reading = draft.readingMessageId to draft.readingOffset
+        compose.runOnIdle { keyboardHeight = 300 }
+        compose.waitForIdle()
+        assertEquals(reading, draft.readingMessageId to draft.readingOffset)
+    }
+
+    private val draft = CodingDraftViewModel()
+    private var keyboardHeight by mutableStateOf(0)
+    private var shown by mutableStateOf(true)
+
+    private fun leaveAndReturn(meanwhile: () -> Unit) {
+        compose.runOnIdle { shown = false }
+        compose.waitForIdle()
+        meanwhile()
+        compose.runOnIdle { shown = true }
+        compose.waitUntil(5_000) { compose.activity.window.decorView.findViewWithTag<View>("coding_message_first") != null }
+        compose.waitForIdle()
+    }
+
+    private fun open(expected: String = replies.keys.last()) {
+        val repository = CodingRemoteRepository(remote)
+        compose.setContent {
+            if (shown) CodingMessageListPage("session", "device", "标题", repository = repository,
+                contentPadding = PaddingValues(bottom = keyboardHeight.dp), retainedDraft = draft)
+        }
+        compose.waitUntil(5_000) { compose.activity.window.decorView.findViewWithTag<View>("coding_message_$expected") != null }
+        compose.waitForIdle()
+    }
+
+    private fun emitChange() = assertTrue(remote.remoteEvents.tryEmit(
+        RemoteEventPayload(null, null, "coding.session.updated", JSONObject().put("sessionId", "session"))))
+
+    private fun announceChange() {
+        compose.runOnIdle { emitChange() }
+        compose.waitForIdle()
+    }
+
+    private fun lines(count: Int) = (1..count).joinToString("\n") { "第 $it 行" }
+
+    private fun list(): SemanticsNodeInteraction = compose.onNode(
+        androidx.compose.ui.test.SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange))
+
+    private fun scrollPosition(): Float =
+        list().fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value()
+
+    private fun scrollEnd(): Float =
+        list().fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].maxValue()
+
+    /** A lazy list reports a maximum beyond its position for as long as it can scroll on. */
+    private fun assertAtEnd() {
+        compose.waitForIdle()
+        val range = list().fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange]
+        assertEquals(range.maxValue(), range.value(), 0f)
+        compose.onNode(hasContentDescription("转到底部")).assertDoesNotExist()
+    }
+
+    private fun row(id: String): ViewGroup = compose.activity.window.decorView.findViewWithTag("coding_message_$id")
+    private fun body(id: String) = row(id).getChildAt(1) as TextView
+    private fun assertUnfolded(id: String) = compose.runOnIdle { assertEquals(Int.MAX_VALUE, body(id).maxLines) }
+}

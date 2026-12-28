@@ -55,16 +55,20 @@ internal class SecureRelayChannel(
     fun start(): Boolean = synchronized(lock) {
         if (state != State.Disconnected) return false
         val newSessionId = ByteArray(32).also(random::nextBytes).let(SecureRemoteProtocol::encodeBase64Url)
-        val ephemeral = keyPairGenerator()
+        // Provider failures surface as checked GeneralSecurityExceptions, which Kotlin does not force us to catch.
+        val ephemeral = try { keyPairGenerator() } catch (_: Exception) {
+            invalidateLocked("ephemeral_key_unavailable")
+            return false
+        }
         val nonce = ByteArray(32).also(random::nextBytes)
         val hello = SessionHello(
-            protocolVersion = SecureRemoteProtocol.VERSION.toLong(),
+            protocolVersion = SecureRelayFrames.Version,
             frameType = SecureRelayFrames.ClientHello,
             sessionId = newSessionId,
             tenantId = binding.tenantId,
             hostId = binding.hostId,
             deviceId = binding.deviceId,
-            direction = SecureRelayFrames.MobileToWindows,
+            direction = SecureRelayFrames.ControllerToHost,
             bindingVersion = binding.bindingVersion.toLong(),
             keyVersion = binding.deviceKeyVersion.toLong(),
             ephemeralPublicKey = SecureRemoteCrypto.encodeP256PublicKey(ephemeral.public),
@@ -73,7 +77,7 @@ internal class SecureRelayChannel(
         )
         val signature = try {
             signer(SecureRemoteTranscript.sessionHello(hello))
-        } catch (_: RuntimeException) {
+        } catch (_: Exception) {
             invalidateLocked("device_identity_unavailable")
             return false
         }
@@ -99,7 +103,8 @@ internal class SecureRelayChannel(
                 is SecureRelayFrame.Confirmation -> receiveServerConfirmationLocked(frame)
                 is SecureRelayFrame.Envelope -> receiveEnvelopeLocked(frame)
             }
-        } catch (_: RuntimeException) {
+        } catch (_: Exception) {
+            // Includes checked crypto failures such as AEADBadTagException and InvalidKeyException.
             invalidateLocked("invalid_secure_frame")
             Inbound.Ignored
         }
@@ -111,7 +116,12 @@ internal class SecureRelayChannel(
         if (state != State.Established) return false
         val plaintext = RemotePayloadCodec.commandJson(binding.deviceId, command).toByteArray(Charsets.UTF_8)
         if (plaintext.size > SecureRelayFrames.MaxBusinessPlaintextBytes) return false
-        sendEnvelopeLocked(SecureRelayFrames.RpcRequest, plaintext)
+        try {
+            sendEnvelopeLocked(SecureRelayFrames.RpcRequest, plaintext)
+        } catch (_: Exception) {
+            invalidateLocked("secure_send_failed")
+            false
+        }
     }
 
     fun close(reason: String = "closed") = synchronized(lock) { invalidateLocked(reason) }
@@ -122,7 +132,7 @@ internal class SecureRelayChannel(
         require(hello.frameType == SecureRelayFrames.ServerHello)
         require(hello.sessionId == sessionId)
         require(hello.tenantId == binding.tenantId && hello.hostId == binding.hostId && hello.deviceId == binding.deviceId)
-        require(hello.direction == SecureRelayFrames.WindowsToMobile)
+        require(hello.direction == SecureRelayFrames.HostToController)
         require(hello.bindingVersion == binding.bindingVersion.toLong())
         require(hello.keyVersion == binding.hostKeyVersion.toLong())
         val hostSigningKey = SecureRemoteProtocol.decodeBase64Url(binding.hostSigningPublicKey)
@@ -146,17 +156,17 @@ internal class SecureRelayChannel(
         )
         completeTranscript = complete
         confirmationKey = SecureRemoteCrypto.hkdfSha256(sessionMaster, byteArrayOf(), "session confirmation".toByteArray(), 32)
-        outboundKey = SecureRemoteCrypto.hkdfSha256(sessionMaster, byteArrayOf(), "android to windows key".toByteArray(), 32)
-        inboundKey = SecureRemoteCrypto.hkdfSha256(sessionMaster, byteArrayOf(), "windows to android key".toByteArray(), 32)
-        outboundNoncePrefix = SecureRemoteCrypto.hkdfSha256(sessionMaster, byteArrayOf(), "android to windows nonce prefix".toByteArray(), 4)
-        inboundNoncePrefix = SecureRemoteCrypto.hkdfSha256(sessionMaster, byteArrayOf(), "windows to android nonce prefix".toByteArray(), 4)
+        outboundKey = SecureRemoteCrypto.hkdfSha256(sessionMaster, byteArrayOf(), "controller to host key".toByteArray(), 32)
+        inboundKey = SecureRemoteCrypto.hkdfSha256(sessionMaster, byteArrayOf(), "host to controller key".toByteArray(), 32)
+        outboundNoncePrefix = SecureRemoteCrypto.hkdfSha256(sessionMaster, byteArrayOf(), "controller to host nonce prefix".toByteArray(), 4)
+        inboundNoncePrefix = SecureRemoteCrypto.hkdfSha256(sessionMaster, byteArrayOf(), "host to controller nonce prefix".toByteArray(), 4)
         val confirmation = SecureRemoteCrypto.hmacSha256(
             checkNotNull(confirmationKey),
-            SecureRemoteTranscript.sessionConfirmation(complete, SecureRelayFrames.Android),
+            SecureRemoteTranscript.sessionConfirmation(complete, SecureRelayFrames.Controller, SecureRelayFrames.Version),
         )
         require(sendText(SecureRelayFrames.serializeConfirmation(
             checkNotNull(sessionId), binding.tenantId, binding.hostId, binding.deviceId,
-            SecureRelayFrames.MobileToWindows, SecureRelayFrames.Android, confirmation,
+            SecureRelayFrames.ControllerToHost, SecureRelayFrames.Controller, confirmation,
         )))
         state = State.AwaitingServerConfirmation
         return Inbound.Ignored
@@ -166,10 +176,10 @@ internal class SecureRelayChannel(
         require(state == State.AwaitingServerConfirmation)
         require(frame.sessionId == sessionId)
         require(frame.tenantId == binding.tenantId && frame.hostId == binding.hostId && frame.deviceId == binding.deviceId)
-        require(frame.direction == SecureRelayFrames.WindowsToMobile && frame.senderRole == SecureRelayFrames.Windows)
+        require(frame.direction == SecureRelayFrames.HostToController && frame.senderRole == SecureRelayFrames.Host)
         val expected = SecureRemoteCrypto.hmacSha256(
             checkNotNull(confirmationKey),
-            SecureRemoteTranscript.sessionConfirmation(checkNotNull(completeTranscript), SecureRelayFrames.Windows),
+            SecureRemoteTranscript.sessionConfirmation(checkNotNull(completeTranscript), SecureRelayFrames.Host, SecureRelayFrames.Version),
         )
         require(MessageDigest.isEqual(expected, frame.confirmation))
         state = State.Established
@@ -182,7 +192,7 @@ internal class SecureRelayChannel(
         val envelope = frame.envelope
         require(envelope.sessionId == sessionId)
         require(envelope.tenantId == binding.tenantId && envelope.hostId == binding.hostId && envelope.deviceId == binding.deviceId)
-        require(envelope.direction == SecureRelayFrames.WindowsToMobile)
+        require(envelope.direction == SecureRelayFrames.HostToController)
         require(envelope.kind == SecureRelayFrames.RpcResponse || envelope.kind == SecureRelayFrames.Event)
         require(envelope.sequence.toLong() == inboundSequence + 1)
         val expectedNonce = SecureRemoteCrypto.envelopeNonce(checkNotNull(inboundNoncePrefix), envelope.sequence)
@@ -208,13 +218,13 @@ internal class SecureRelayChannel(
         val sequence = outboundSequence.toULong()
         val nonce = SecureRemoteCrypto.envelopeNonce(checkNotNull(outboundNoncePrefix), sequence)
         val envelope = SecureEnvelope(
-            protocolVersion = SecureRemoteProtocol.VERSION.toLong(),
+            protocolVersion = SecureRelayFrames.Version,
             frameType = SecureRelayFrames.Envelope,
             sessionId = checkNotNull(sessionId),
             tenantId = binding.tenantId,
             hostId = binding.hostId,
             deviceId = binding.deviceId,
-            direction = SecureRelayFrames.MobileToWindows,
+            direction = SecureRelayFrames.ControllerToHost,
             kind = kind,
             messageId = "android-message-${UUID.randomUUID().toString().replace("-", "")}",
             sequence = sequence,

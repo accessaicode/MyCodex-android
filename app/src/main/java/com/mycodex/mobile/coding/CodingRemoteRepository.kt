@@ -8,7 +8,9 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import org.json.JSONArray
 import org.json.JSONObject
-import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 interface CodingConversationRepository {
     val mode: CodingRemoteMode
@@ -30,6 +32,7 @@ interface CodingConversationRepository {
             errorCode = legacy.errorCode,
             generating = legacy.generating,
             tailConnected = true,
+            latestAssistantMessageId = legacy.items.lastOrNull { it.role == CodingMessageRole.Assistant }?.id,
             capabilityState = RemoteHostCapabilityState.Legacy,
         )
     }
@@ -41,10 +44,21 @@ interface CodingConversationRepository {
         cursor: String? = null,
     ): CodingMessageContentResult = CodingMessageContentResult(CodingLoadState.Error, errorCode = "operation_not_available")
 
+    /**
+     * Where the conversation ends, as cheaply as possible (before a send records its position). The page's items are
+     * not meant to be shown; [CodingMessagePageResult.tailMessageId] or a page reaching the end tells the position.
+     */
+    suspend fun peekConversationEnd(sessionId: String): CodingMessagePageResult = loadMessagePage(sessionId)
+
+    /**
+     * Sends a message. [operationId] is its at-most-once key on the host, taken from the draft's submission; without
+     * one the connection keys the write by its payload.
+     */
     suspend fun sendMessage(
         sessionId: String,
         text: String,
         attachments: List<CodingInputAttachment> = emptyList(),
+        operationId: String? = null,
     ): CodingSendResult
 
     suspend fun stopGeneration(sessionId: String): CodingStopResult
@@ -57,8 +71,15 @@ class CodingRemoteRepository(
     private val nowMillis: () -> Long = System::currentTimeMillis,
 ) : CodingConversationRepository {
     override val remoteEvents: Flow<RemoteEventPayload> = eventSource?.remoteEvents ?: emptyFlow()
-    private var capabilityState = RemoteHostCapabilityState.Unknown
+    // Full-message saves read on Dispatchers.IO while pages load on the main thread; the lock makes one probe serve both.
+    private val capabilityLock = Mutex()
+    @Volatile private var capabilityState = RemoteHostCapabilityState.Unknown
+    @Volatile private var contentChunksSupported = false
+    private var capabilityCheckedAtMillis = 0L
     private var capabilityRetryAtMillis = 0L
+    /** Index into [MessagePageLimits] that last fitted for each session, so later pages skip sizes that were too large. */
+    private val messagePageLimitIndex = ConcurrentHashMap<String, Int>()
+    internal val insights = SessionInsightsRepository(gateway, mode)
 
     suspend fun loadWorkspaces(): CodingListResult<CodingWorkspace> {
         val event = gateway?.sendCommand(
@@ -386,15 +407,17 @@ class CodingRemoteRepository(
         )
     }
 
-    override suspend fun sendMessage(
+    /** The command [sendMessage] sends for this input, or null when the input would be rejected before sending. */
+    fun messageSendCommand(
         sessionId: String,
         text: String,
         attachments: List<CodingInputAttachment>,
-    ): CodingSendResult {
+        operationId: String? = null,
+    ): RemoteCommandPayload? {
         val submittedText = text.trim()
         val submittedAttachments = attachments.filter { it.path.isNotBlank() && it.type.isNotBlank() }
         if (sessionId.isBlank() || (submittedText.isBlank() && submittedAttachments.isEmpty())) {
-            return CodingSendResult(CodingSendState.Error, errorCode = "invalid_input")
+            return null
         }
 
         val payload = JSONObject().put("sessionId", sessionId)
@@ -404,14 +427,23 @@ class CodingRemoteRepository(
         if (submittedAttachments.isNotEmpty()) {
             payload.put("inputItems", submittedAttachments.toInputItemsJson())
         }
+        return RemoteCommandPayload(
+            operationId = operationId,
+            commandType = command("message.send"),
+            payload = payload,
+        )
+    }
 
-        val event = gateway?.sendCommand(
-            RemoteCommandPayload(
-                operationId = newRemoteOperationId(),
-                commandType = command("message.send"),
-                payload = payload,
-            ),
-        ) ?: return CodingSendResult(CodingSendState.Unavailable)
+    override suspend fun sendMessage(
+        sessionId: String,
+        text: String,
+        attachments: List<CodingInputAttachment>,
+        operationId: String?,
+    ): CodingSendResult {
+        val command = messageSendCommand(sessionId, text, attachments, operationId)
+            ?: return CodingSendResult(CodingSendState.Error, errorCode = "invalid_input")
+
+        val event = gateway?.sendCommand(command) ?: return CodingSendResult(CodingSendState.Unavailable)
 
         if (event.errorCode != null) {
             return CodingSendResult(CodingSendState.Error, errorCode = event.errorCode)
@@ -523,9 +555,13 @@ class CodingRemoteRepository(
             return CodingListResult(CodingLoadState.Error, errorCode = event.errorCode)
         }
 
+        val sessions = event.payload.optJSONArray("sessions")
+        if (sessions == null || event.eventType !in setOf(event("sessions.list.result"), "rpc.response")) {
+            return CodingListResult(CodingLoadState.Error, errorCode = "sessions_not_loaded")
+        }
         return CodingListResult(
             state = CodingLoadState.Loaded,
-            items = event.payload.optJSONArray("sessions").toSessions(),
+            items = sessions.toSessions(),
         )
     }
 
@@ -541,30 +577,79 @@ class CodingRemoteRepository(
         anchorMessageId: String?,
     ): CodingMessagePageResult {
         if (sessionId.isBlank()) return CodingMessagePageResult(CodingLoadState.Error, errorCode = "invalid_input")
-        val capability = resolveCapability()
-        val payload = JSONObject().put("sessionId", sessionId).put("limit", 100)
-        if (capability == RemoteHostCapabilityState.Supported) {
-            payload.put("pagingVersion", 1)
-            beforeCursor?.let { payload.put("beforeCursor", it) }
-            afterCursor?.let { payload.put("afterCursor", it) }
-            anchorMessageId?.let { payload.put("anchorMessageId", it) }
+        var capability = resolveCapability()
+        // The host centres an anchored page 50 messages before the anchor, so only a full page can contain it.
+        var limitIndex = if (anchorMessageId != null) 0 else messagePageLimitIndex[sessionId] ?: 0
+        var reprobed = false
+        var event: RemoteEventPayload
+        while (true) {
+            event = requestMessagePage(sessionId, capability, MessagePageLimits[limitIndex], beforeCursor, afterCursor, anchorMessageId)
+                ?: return CodingMessagePageResult(CodingLoadState.Unavailable, capabilityState = capability)
+            if (event.errorCode == "response_too_large" && limitIndex < MessagePageLimits.lastIndex) {
+                // A page of large messages can exceed what the host may send at once; ask for fewer messages.
+                limitIndex += 1
+            } else if (event.errorCode == "mobile_upgrade_required" && capability != RemoteHostCapabilityState.Supported && !reprobed) {
+                // Only a paging host answers this, so it was updated since the last probe: probe again and retry once.
+                reprobed = true
+                capability = capabilityLock.withLock {
+                    invalidateCapability()
+                    resolveCapabilityLocked()
+                }
+                if (capability != RemoteHostCapabilityState.Supported) break
+            } else {
+                break
+            }
         }
+
+        if (event.errorCode != "response_too_large" && anchorMessageId == null) messagePageLimitIndex[sessionId] = limitIndex
+        return event.toMessagePage(capability, anchorMessageId)
+    }
+
+    /**
+     * One message from the end: no capability probe (the last known answer is used) and a short timeout, so a send
+     * on a bad connection is not held up. Windows names the conversation's newest message on every page.
+     */
+    override suspend fun peekConversationEnd(sessionId: String): CodingMessagePageResult {
+        if (sessionId.isBlank()) return CodingMessagePageResult(CodingLoadState.Error, errorCode = "invalid_input")
+        val capability = capabilityState
+        val payload = JSONObject().put("sessionId", sessionId).put("limit", 1)
+        if (capability == RemoteHostCapabilityState.Supported) payload.put("pagingVersion", 1)
         val event = gateway?.sendCommand(
             RemoteCommandPayload(
                 commandType = command("messages.list"),
                 payload = payload,
-                timeoutMillis = 30_000L,
+                timeoutMillis = PeekTimeoutMillis,
                 keepConnectionOnTimeout = true,
             ),
         ) ?: return CodingMessagePageResult(CodingLoadState.Unavailable, capabilityState = capability)
+        return event.toMessagePage(capability, anchorMessageId = null)
+    }
 
+    private fun RemoteEventPayload.toMessagePage(capability: RemoteHostCapabilityState, anchorMessageId: String?): CodingMessagePageResult {
+        val event = this
         if (event.errorCode != null) {
             return CodingMessagePageResult(CodingLoadState.Error, errorCode = event.errorCode, capabilityState = capability)
         }
 
+        val messages = event.payload.optJSONArray("messages")
+        if (messages == null || event.eventType !in setOf(event("messages.list.result"), "rpc.response")) {
+            return CodingMessagePageResult(CodingLoadState.Error, errorCode = "messages_not_loaded", capabilityState = capability)
+        }
+        val items = messages.toMessages()
+        val hasNewer = event.payload.optBoolean("hasNewer", false)
+        val tailConnected = event.payload.optBoolean("tailConnected", !hasNewer)
+        val latestAssistantId = event.payload.optionalString("latestAssistantMessageId")
+            ?: if (tailConnected) items.lastOrNull { it.role == CodingMessageRole.Assistant }?.id else null
+        val resolvedAnchor = event.payload.optionalString("resolvedAnchorMessageId")
+        // A page that does not contain the anchor (a smaller page starts before it) cannot keep the reader's place.
+        val anchorFound = when {
+            anchorMessageId == null || capability != RemoteHostCapabilityState.Supported -> true
+            event.payload.has("anchorFound") && !event.payload.optBoolean("anchorFound", true) -> false
+            else -> (resolvedAnchor ?: anchorMessageId).let { target -> items.any { it.id == target } }
+        }
         return CodingMessagePageResult(
             state = CodingLoadState.Loaded,
-            items = event.payload.optJSONArray("messages").toMessages(),
+            items = items,
             generating = if (event.payload.has("generating") && !event.payload.isNull("generating")) {
                 event.payload.optBoolean("generating")
             } else {
@@ -573,18 +658,45 @@ class CodingRemoteRepository(
             olderCursor = event.payload.optionalString("olderCursor") ?: event.payload.optionalString("nextCursor"),
             newerCursor = event.payload.optionalString("newerCursor"),
             hasOlder = event.payload.optBoolean("hasOlder", false),
-            hasNewer = event.payload.optBoolean("hasNewer", false),
-            tailConnected = event.payload.optBoolean("tailConnected", !event.payload.optBoolean("hasNewer", false)),
-            latestAssistantMessageId = event.payload.optionalString("latestAssistantMessageId"),
+            hasNewer = hasNewer,
+            tailConnected = tailConnected,
+            latestAssistantMessageId = latestAssistantId,
+            tailMessageId = event.payload.optionalString("tailMessageId"),
             historyRevision = event.payload.optionalString("historyRevision"),
-            anchorFound = !event.payload.has("anchorFound") || event.payload.optBoolean("anchorFound", true),
-            resolvedAnchorMessageId = event.payload.optionalString("resolvedAnchorMessageId"),
+            anchorFound = anchorFound,
+            resolvedAnchorMessageId = resolvedAnchor,
             capabilityState = capability,
         )
     }
 
+    private suspend fun requestMessagePage(
+        sessionId: String,
+        capability: RemoteHostCapabilityState,
+        limit: Int,
+        beforeCursor: String?,
+        afterCursor: String?,
+        anchorMessageId: String?,
+    ): RemoteEventPayload? {
+        val payload = JSONObject().put("sessionId", sessionId).put("limit", limit)
+        if (capability == RemoteHostCapabilityState.Supported) {
+            payload.put("pagingVersion", 1)
+            beforeCursor?.let { payload.put("beforeCursor", it) }
+            afterCursor?.let { payload.put("afterCursor", it) }
+            anchorMessageId?.let { payload.put("anchorMessageId", it) }
+        }
+        return gateway?.sendCommand(
+            RemoteCommandPayload(
+                commandType = command("messages.list"),
+                payload = payload,
+                timeoutMillis = 30_000L,
+                keepConnectionOnTimeout = true,
+            ),
+        )
+    }
+
     override suspend fun readMessageContent(sessionId: String, messageId: String, contentVersion: String?, cursor: String?): CodingMessageContentResult {
-        if (resolveCapability() != RemoteHostCapabilityState.Supported) return CodingMessageContentResult(CodingLoadState.Error, errorCode = "operation_not_available")
+        resolveCapability()
+        if (!contentChunksSupported) return CodingMessageContentResult(CodingLoadState.Error, errorCode = "operation_not_available")
         val event = gateway?.sendCommand(RemoteCommandPayload(
             commandType = command("message.content.read"),
             payload = JSONObject().put("sessionId", sessionId).put("messageId", messageId).put("contentVersion", contentVersion ?: JSONObject.NULL).put("cursor", cursor ?: JSONObject.NULL),
@@ -593,30 +705,60 @@ class CodingRemoteRepository(
         )) ?: return CodingMessageContentResult(CodingLoadState.Unavailable)
         if (event.errorCode != null) return CodingMessageContentResult(CodingLoadState.Error, errorCode = event.errorCode)
         if (event.eventType != event("message.content.result")) return CodingMessageContentResult(CodingLoadState.Error, errorCode = "content_not_loaded")
+        val complete = event.payload.optBoolean("complete", false)
+        val nextCursor = event.payload.optionalString("nextCursor")
+        if (!complete && (nextCursor.isNullOrBlank() || nextCursor == cursor)) {
+            return CodingMessageContentResult(CodingLoadState.Error, errorCode = "invalid_cursor")
+        }
         return CodingMessageContentResult(
             state = CodingLoadState.Loaded,
-            text = event.payload.optionalString("text").orEmpty(),
-            nextCursor = event.payload.optionalString("nextCursor"),
+            text = event.payload.opt("text") as? String ?: return CodingMessageContentResult(CodingLoadState.Error, errorCode = "content_not_loaded"),
+            nextCursor = nextCursor,
             loadedUtf8Bytes = event.payload.optLong("loadedUtf8Bytes", 0),
             totalUtf8Bytes = event.payload.optLong("totalUtf8Bytes", 0),
-            complete = event.payload.optBoolean("complete", false),
+            complete = complete,
         )
     }
 
-    private suspend fun resolveCapability(): RemoteHostCapabilityState {
-        if (capabilityState != RemoteHostCapabilityState.Unknown) return capabilityState
-        if (nowMillis() < capabilityRetryAtMillis) return capabilityState
+    private suspend fun resolveCapability(): RemoteHostCapabilityState = capabilityLock.withLock { resolveCapabilityLocked() }
+
+    private suspend fun resolveCapabilityLocked(): RemoteHostCapabilityState {
+        val now = nowMillis()
+        // A known answer is reused for a while only: the computer can be updated while this connection stays open.
+        if (capabilityState != RemoteHostCapabilityState.Unknown && now < capabilityCheckedAtMillis + CapabilityCacheMillis) return capabilityState
+        // A failed probe would otherwise delay every page load; until the retry time, keep the last known answer.
+        if (now < capabilityRetryAtMillis) return capabilityState
         val event = gateway?.sendCommand(RemoteCommandPayload(commandType = "host.capabilities.get", timeoutMillis = 30_000L, keepConnectionOnTimeout = true))
-            ?: return RemoteHostCapabilityState.Unknown
-        capabilityState = when {
-            event.errorCode == "unsupported_command" -> RemoteHostCapabilityState.Legacy
-            event.errorCode != null || event.eventType != "host.capabilities.result" -> RemoteHostCapabilityState.Unknown
-            event.payload.optJSONArray("capabilities")?.let { values -> (0 until values.length()).any { values.optString(it) == "conversation.messages.pagination.v1" } } == true -> RemoteHostCapabilityState.Supported
-            else -> RemoteHostCapabilityState.Unknown
+            ?: return capabilityState
+        val capabilities = event.payload.optJSONArray("capabilities")
+            ?.let { values -> (0 until values.length()).mapNotNullTo(mutableSetOf()) { values.opt(it) as? String } }
+        when {
+            // Nothing was learned about the computer; ask again with the next request.
+            event.errorCode in TransportErrorCodes -> return capabilityState
+            event.errorCode == "unsupported_command" -> {
+                capabilityState = RemoteHostCapabilityState.Legacy
+                contentChunksSupported = false
+            }
+            event.errorCode != null || event.eventType != "host.capabilities.result" || capabilities == null -> {
+                capabilityRetryAtMillis = now + CapabilityRetryDelayMillis
+                return capabilityState
+            }
+            else -> {
+                // A computer that lists its capabilities without paging serves the whole history in one response.
+                capabilityState = if (PaginationCapability in capabilities) RemoteHostCapabilityState.Supported else RemoteHostCapabilityState.Legacy
+                contentChunksSupported = ContentChunksCapability in capabilities
+            }
         }
-        // A timed-out probe would otherwise delay every page load by the full timeout; retry it later instead.
-        if (event.errorCode == "request_timeout") capabilityRetryAtMillis = nowMillis() + CapabilityRetryDelayMillis
+        capabilityCheckedAtMillis = now
+        capabilityRetryAtMillis = 0L
         return capabilityState
+    }
+
+    private fun invalidateCapability() {
+        capabilityState = RemoteHostCapabilityState.Unknown
+        contentChunksSupported = false
+        capabilityCheckedAtMillis = 0L
+        capabilityRetryAtMillis = 0L
     }
 
     private suspend fun operateWorkspace(commandType: String, payload: JSONObject): CodingWorkspaceOperationResult {
@@ -739,8 +881,8 @@ class CodingRemoteRepository(
     private fun JSONObject.toWorkspace(id: String = optString("id")): CodingWorkspace {
         return CodingWorkspace(
             id = id,
-            name = optString("name").ifBlank { optString("path").ifBlank { id } },
-            path = optString("path"),
+            name = optionalString("name") ?: optionalString("path") ?: id,
+            path = optionalString("path").orEmpty(),
             lastSessionId = optionalString("lastSessionId"),
         )
     }
@@ -766,8 +908,8 @@ class CodingRemoteRepository(
     private fun JSONObject.toSession(id: String = optString("id")): CodingSession {
         return CodingSession(
             id = id,
-            workspaceId = optString("workspaceId"),
-            title = optString("title").ifBlank { id },
+            workspaceId = optionalString("workspaceId").orEmpty(),
+            title = optionalString("title") ?: id,
             createdAt = optionalString("createdAt"),
             updatedAt = optionalString("updatedAt"),
             branchKind = optionalString("branchKind").toCodingSessionBranchKind(),
@@ -780,7 +922,7 @@ class CodingRemoteRepository(
 
     private fun JSONObject.toSessionSettings(): CodingSessionSettings {
         return CodingSessionSettings(
-            sessionId = optString("sessionId"),
+            sessionId = optionalString("sessionId").orEmpty(),
             workspaceId = optionalString("workspaceId"),
             modelId = optionalString("modelId"),
             reasoningEffort = optionalString("reasoningEffort"),
@@ -812,7 +954,7 @@ class CodingRemoteRepository(
                 add(
                     CodingModelOption(
                         modelId = id,
-                        displayName = item.optString("displayName").ifBlank { id },
+                        displayName = item.optionalString("displayName") ?: id,
                         defaultReasoningEffort = item.optionalString("defaultReasoningEffort"),
                         reasoningEfforts = item.optJSONArray("reasoningEfforts").toStringList(),
                     ),
@@ -861,11 +1003,8 @@ class CodingRemoteRepository(
         return buildList {
             for (index in 0 until length()) {
                 val item = optJSONObject(index) ?: continue
-                val path = item.optString("path")
-                if (path.isBlank()) {
-                    continue
-                }
-                val type = item.optString("type").ifBlank { fallbackType }
+                val path = item.optionalString("path") ?: continue
+                val type = item.optionalString("type") ?: fallbackType
                 val name = item.optionalString("name")
                 val displayName = item.optionalString("displayName") ?: name ?: path
                 val scope = item.optionalString("scope")
@@ -905,13 +1044,14 @@ class CodingRemoteRepository(
                     continue
                 }
 
+                val content = item.opt("content") as? String ?: ""
                 add(
                     CodingMessage(
                         id = id,
                         role = item.optionalString("role").orEmpty().toMessageRole(),
-                        content = item.optionalString("content").orEmpty(),
+                        content = content,
                         contentTruncated = item.optBoolean("contentTruncated", false),
-                        contentUtf8ByteCount = item.optLong("contentUtf8ByteCount", item.optionalString("content").orEmpty().toByteArray(Charsets.UTF_8).size.toLong()),
+                        contentUtf8ByteCount = item.optLong("contentUtf8ByteCount", content.toByteArray(Charsets.UTF_8).size.toLong()),
                         contentVersion = item.optionalString("contentVersion"),
                         createdAt = item.optionalString("createdAt"),
                         threadId = item.optionalString("threadId"),
@@ -919,7 +1059,7 @@ class CodingRemoteRepository(
                         turnIndex = item.optInt("turnIndex", 0),
                         turnCount = item.optInt("turnCount", 0),
                         turnPreview = item.optionalString("turnPreview"),
-                        actions = item.optJSONObject("actions").toMessageActions(item.optionalString("content").orEmpty()),
+                        actions = item.optJSONObject("actions").toMessageActions(content),
                         operationPreview = item.optJSONObject("operationPreview").toMessageOperationPreview(),
                     ),
                 )
@@ -956,16 +1096,6 @@ class CodingRemoteRepository(
         )
     }
 
-    private fun JSONObject.optionalString(key: String): String? {
-        if (!has(key) || isNull(key)) {
-            return null
-        }
-
-        return optString(key).takeUnless {
-            it.isBlank() || it.equals("null", ignoreCase = true)
-        }
-    }
-
     private fun String.toMessageRole(): CodingMessageRole {
         return when (lowercase()) {
             "user" -> CodingMessageRole.User
@@ -976,13 +1106,20 @@ class CodingRemoteRepository(
         }
     }
 
-    private fun newRemoteOperationId(): String {
-        return "android-operation-${UUID.randomUUID().toString().replace("-", "")}"
-    }
-
     private fun command(name: String): String = mode.command(name)
 
     private fun event(name: String): String = mode.event(name)
 }
 
 private const val CapabilityRetryDelayMillis = 60_000L
+private const val CapabilityCacheMillis = 10 * 60_000L
+private const val PeekTimeoutMillis = 4_000L
+private const val PaginationCapability = "conversation.messages.pagination.v1"
+private const val ContentChunksCapability = "conversation.message.contentChunks.v1"
+private val TransportErrorCodes = setOf(
+    "connection_unavailable", "connection_failed", "connection_closed", "connection_timeout",
+    "connection_setup_failed", "network_error", "send_failed", "secure_send_failed", "duplicate_request",
+)
+
+/** Page sizes for messages.list; smaller ones are only used when the host reports response_too_large. */
+private val MessagePageLimits = intArrayOf(100, 50, 20)

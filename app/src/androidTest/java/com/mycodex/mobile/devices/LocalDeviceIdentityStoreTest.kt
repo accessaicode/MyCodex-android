@@ -8,10 +8,8 @@ import java.security.KeyStore
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
-import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -46,10 +44,6 @@ class LocalDeviceIdentityStoreTest {
                 transcript = transcript,
                 rawSignature = signature,
             ),
-        )
-        assertArrayEquals(
-            store.deriveAgreement(java.util.Base64.getUrlDecoder().decode(first.agreementPublicKey)),
-            store.deriveAgreement(java.util.Base64.getUrlDecoder().decode(second.agreementPublicKey)),
         )
     }
 
@@ -117,21 +111,31 @@ class LocalDeviceIdentityStoreTest {
     }
 
     @Test
-    fun deriveAgreementNeverCreatesANewIdentity() {
-        resetIdentity()
-        val peer = SecureRemoteCrypto.encodeP256PublicKey(
-            java.security.KeyPairGenerator.getInstance("EC").apply {
-                initialize(java.security.spec.ECGenParameterSpec("secp256r1"))
-            }.generateKeyPair().public,
+    fun missingKeyIsNotReplacedOutsideSignIn() {
+        val first = LocalDeviceIdentityStore(context).load()
+        deleteAgreementKey()
+
+        val error = runCatching { LocalDeviceIdentityStore(context).load(allowCreation = false) }.exceptionOrNull()
+        assertEquals(DeviceIdentityException.IDENTITY_MISSING, (error as? DeviceIdentityException)?.code)
+        assertEquals(
+            first.deviceId,
+            context.getSharedPreferences("local_device_identity", Context.MODE_PRIVATE).getString("device_id", null),
         )
 
-        assertThrows(DeviceIdentityException::class.java) {
-            LocalDeviceIdentityStore(context).deriveAgreement(peer)
+        val replacement = LocalDeviceIdentityStore(context).load()
+        assertFalse(first.signingPublicKey == replacement.signingPublicKey)
+        assertEquals(replacement, LocalDeviceIdentityStore(context).load(allowCreation = false))
+    }
+
+    private fun deleteAgreementKey() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            KeyStore.getInstance("AndroidKeyStore").apply {
+                load(null)
+                deleteEntry("mycodex.remote.device.agreement.v1")
+            }
+        } else {
+            java.io.File(context.noBackupFilesDir, "remote-device-agreement-v1.bin").delete()
         }
-        assertFalse(
-            context.getSharedPreferences("local_device_identity", Context.MODE_PRIVATE)
-                .contains("device_id"),
-        )
     }
 
     @Test

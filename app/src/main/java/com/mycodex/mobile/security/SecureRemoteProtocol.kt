@@ -3,8 +3,6 @@ package com.mycodex.mobile.security
 import java.util.Base64
 
 object SecureRemoteProtocol {
-    const val VERSION = 1
-
     fun encodeBase64Url(value: ByteArray): String {
         return Base64.getUrlEncoder().withoutPadding().encodeToString(value)
     }

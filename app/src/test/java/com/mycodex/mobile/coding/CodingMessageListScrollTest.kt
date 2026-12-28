@@ -25,16 +25,17 @@ class CodingMessageListScrollTest {
     }
 
     @Test
-    fun shouldFollowNewMessagesOnlyWhenAlreadyAtBottom() {
-        assertEquals(true, isNearMessageListBottom(lastVisibleMessageIndex = 4, messageCount = 5))
-        assertEquals(false, isNearMessageListBottom(lastVisibleMessageIndex = 1, messageCount = 5))
-    }
-
-    @Test
     fun scrollToBottomButtonShowsOnlyWhenLastItemIsNotVisible() {
         assertEquals(false, shouldShowMessageListBottomButton(lastVisibleItemIndex = null, totalItems = 0))
         assertEquals(false, shouldShowMessageListBottomButton(lastVisibleItemIndex = 4, totalItems = 5))
         assertEquals(false, shouldShowMessageListBottomButton(lastVisibleItemIndex = 0, totalItems = 1))
         assertEquals(true, shouldShowMessageListBottomButton(lastVisibleItemIndex = 2, totalItems = 5))
+    }
+
+    @Test
+    fun scrollToBottomButtonAlsoLeadsToTheEndOfAReplyTallerThanTheScreen() {
+        assertEquals(true, shouldShowMessageListBottomButton(4, 5, hiddenHeight = 501, viewportHeight = 1000))
+        assertEquals(false, shouldShowMessageListBottomButton(4, 5, hiddenHeight = 500, viewportHeight = 1000))
+        assertEquals(false, shouldShowMessageListBottomButton(4, 5, hiddenHeight = 0, viewportHeight = 1000))
     }
 }

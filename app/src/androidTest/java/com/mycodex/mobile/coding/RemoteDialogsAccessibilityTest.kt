@@ -38,6 +38,22 @@ class RemoteDialogsAccessibilityTest {
     val composeRule = createAndroidComposeRule<NativeControlsTestActivity>()
 
     @Test
+    fun deferringToolInputAtDoubleFontKeepsTheRequestAndAnswers() {
+        var deferred = false
+        var remoteActions = 0
+        val state = RemoteToolInputUiState(activeRequest = toolInputRequest, answers = mapOf("notes" to listOf("草稿")))
+        setDoubleFontContent {
+            RemoteToolInputDialog(
+                state = state, onAnswerChanged = { _, _ -> remoteActions++ },
+                onSubmit = { remoteActions++ }, onCancel = { remoteActions++ }, onLater = { deferred = true },
+            )
+        }
+        composeRule.onNodeWithText("稍后处理").assertIsDisplayed().performClick()
+        assertTrue(deferred)
+        assertEquals(0, remoteActions)
+    }
+
+    @Test
     fun approvalDialogAtDoubleFontScrollsAndOnlyExplicitActionResponds() {
         val decisions = mutableListOf<RemoteApprovalDecision>()
 
@@ -137,6 +153,7 @@ class RemoteDialogsAccessibilityTest {
             )
         }
 
+        composeRule.onNode(androidx.compose.ui.test.SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.PaneTitle, toolInputRequest.title)).assertExists()
         composeRule.onAllNodes(isHeading()).assertCountEquals(3)
         listOf("选择执行模式", "输入访问令牌", "补充说明").forEach { question ->
             composeRule.onNode(hasText(question) and isHeading()).assertExists()
@@ -191,6 +208,62 @@ class RemoteDialogsAccessibilityTest {
         }
         assertToolInputActionsDisabled()
         assertEquals(0, callbackCount)
+    }
+
+    @Test
+    fun approvalDialogShowsWhatIsApprovedAndExplainsMissingChoices() {
+        setDoubleFontContent {
+            RemoteApprovalDialog(
+                state = RemoteApprovalUiState(
+                    activeRequest = approvalRequest.copy(
+                        questionText = "运行构建？",
+                        summaryText = "运行 dotnet build",
+                        detailsText = "命令：dotnet build\n目录：E:/repo",
+                        decisions = emptyList(),
+                    ),
+                ),
+                onDecision = {},
+                onLater = {},
+            )
+        }
+
+        composeRule.onNodeWithText("运行构建？").assertExists()
+        composeRule.onNodeWithText("运行 dotnet build").assertExists()
+        composeRule.onNode(hasText("详细信息") and isHeading()).assertExists()
+        composeRule.onNodeWithText("命令：dotnet build\n目录：E:/repo").assertExists()
+        composeRule.onNodeWithText(RemoteNoActionsText).assertExists()
+        composeRule.onNodeWithText("稍后处理").assertIsDisplayed()
+    }
+
+    @Test
+    fun toolInputShowsRequestContextAndOptionDescriptionsAsRadioButtons() {
+        setDoubleFontContent {
+            RemoteToolInputDialog(
+                state = RemoteToolInputUiState(
+                    activeRequest = toolInputRequest.copy(
+                        headerText = "需要确认部署方式",
+                        detailsText = "将部署到 staging",
+                        questions = listOf(
+                            toolInputRequest.questions.first().copy(
+                                header = "模式",
+                                description = "影响执行顺序",
+                                options = listOf(RemoteToolInputOption("标准流程", "standard", "逐步确认")),
+                            ),
+                        ),
+                    ),
+                ),
+                onAnswerChanged = { _, _ -> },
+                onSubmit = {},
+                onCancel = {},
+            )
+        }
+
+        listOf("需要确认部署方式", "将部署到 staging", "模式", "影响执行顺序").forEach { text ->
+            composeRule.onNodeWithText(text).assertExists()
+        }
+        composeRule.onNodeWithContentDescription("标准流程，逐步确认")
+            .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, androidx.compose.ui.semantics.Role.RadioButton))
+            .assertHasClickAction()
     }
 
     private fun setDoubleFontContent(content: @Composable () -> Unit) {

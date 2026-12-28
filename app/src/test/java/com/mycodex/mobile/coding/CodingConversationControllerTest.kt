@@ -1,10 +1,13 @@
 package com.mycodex.mobile.coding
 
+import com.mycodex.mobile.relay.RemoteTaskTracker
+import com.mycodex.mobile.relay.RemoteTaskEventAction
 import com.mycodex.mobile.relay.RemoteEventPayload
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -14,6 +17,29 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class CodingConversationControllerTest {
+    @Test
+    fun acceptedCallbackTracksBeforeQueuedTurnReturnsItsPreviousIdleHistory() = runTest {
+        val previous = CodingMessage("previous", CodingMessageRole.Assistant, "old", null)
+        val repo = FakeCodingConversationRepository(listOf(previous)).apply {
+            snapshotGenerating = false
+            nextSendResult = CodingSendResult(CodingSendState.Accepted, dispatchMode = "queue")
+        }
+        val controller = CodingConversationController("session_a", repo, this)
+        val tracker = RemoteTaskTracker()
+        val mode = repo.mode
+        controller.start()
+        advanceUntilIdle()
+        controller.send("new", onAccepted = {
+            tracker.add(mode, "session_a", controller.state.value.latestAssistantMessageId)
+        })
+        advanceUntilIdle()
+        assertEquals(false, controller.state.value.generating)
+        assertEquals(RemoteTaskEventAction.Ignore, tracker.handleSnapshot(mode, "session_a", previous.id, false))
+        assertEquals(RemoteTaskEventAction.Stop, tracker.handleSnapshot(mode, "session_a", "reply", false))
+        assertEquals(RemoteTaskEventAction.Ignore, tracker.handleSnapshot(mode, "session_a", "reply", false))
+        controller.stop()
+    }
+
     @Test
     fun start_loadsInitialMessages() = runTest {
         val repository = FakeCodingConversationRepository(
@@ -138,14 +164,14 @@ class CodingConversationControllerTest {
     }
 
     @Test
-    fun tailEventWithInvalidatedCursorReloadsTheLatestSnapshot() = runTest {
+    fun tailEventReloadsTheLatestSnapshotWithoutAStaleNewerCursor() = runTest {
         val first = CodingMessage("message_a", CodingMessageRole.Assistant, "first", null)
         val second = CodingMessage("message_b", CodingMessageRole.Assistant, "second", null)
         val repository = FakeCodingConversationRepository(initialMessages = listOf(first)).apply {
             pagingSupported = true
+            // Windows rejects a newer cursor as soon as any message was added after it was made.
             failAfterCursorWithHistoryChanged = true
             pageSnapshots = mutableListOf(
-                listOf(first),
                 listOf(first),
                 listOf(first, second),
             )
@@ -158,7 +184,8 @@ class CodingConversationControllerTest {
         advanceUntilIdle()
 
         assertEquals(listOf("message_a", "message_b"), controller.state.value.messages.map { it.id })
-        assertEquals(3, repository.loadCount)
+        assertEquals(2, repository.loadCount)
+        assertEquals(listOf<String?>(null, null), repository.requestedAfterCursors)
         assertEquals(CodingLoadState.Loaded, controller.state.value.loadState)
         controller.stop()
     }
@@ -243,6 +270,44 @@ class CodingConversationControllerTest {
 
         assertEquals(CodingMessageRole.User, controller.state.value.messages.single().role)
         assertEquals("hello", controller.state.value.messages.single().content)
+        controller.stop()
+    }
+
+    @Test
+    fun desktopUserMessageDoesNotAcknowledgeDifferentPendingPhoneMessage() = runTest {
+        val desktop = CodingMessage("desktop", CodingMessageRole.User, "from computer", null)
+        val phone = CodingMessage("phone", CodingMessageRole.User, "from phone", null)
+        val repository = FakeCodingConversationRepository(initialMessages = emptyList(), refreshedMessages = listOf(desktop))
+        val controller = CodingConversationController("session_a", repository, this)
+        controller.start()
+        advanceUntilIdle()
+        controller.send("from phone")
+        advanceUntilIdle()
+        assertEquals(listOf("from computer", "from phone"), controller.state.value.messages.map { it.content })
+        repository.refreshedMessages = listOf(desktop, phone)
+        controller.reload()
+        advanceUntilIdle()
+        assertEquals(listOf(desktop, phone), controller.state.value.messages)
+        controller.stop()
+    }
+
+    @Test
+    fun incrementalPageConfirmsLongPhoneMessageOnceAndKeepsConcurrentDesktopMessage() = runTest {
+        val text = "中文".repeat(2000)
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray())
+        val phone = CodingMessage("phone", CodingMessageRole.User, text.take(40), null,
+            contentTruncated = true, contentVersion = "c1." + java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(digest))
+        val desktop = CodingMessage("desktop", CodingMessageRole.User, "from computer", null)
+        val repository = FakeCodingConversationRepository(initialMessages = emptyList()).apply { pagingSupported = true }
+        val controller = CodingConversationController("session_a", repository, this)
+        controller.start()
+        advanceUntilIdle()
+        controller.send(text)
+        advanceUntilIdle()
+        repository.refreshedMessages = listOf(desktop, phone)
+        repository.emit(RemoteEventPayload(null, null, "coding.session.updated", JSONObject().put("sessionId", "session_a")))
+        advanceUntilIdle()
+        assertEquals(listOf(desktop, phone), controller.state.value.messages)
         controller.stop()
     }
 
@@ -390,13 +455,15 @@ class CodingConversationControllerTest {
         advanceUntilIdle()
         repository.nextSendResult = CodingSendResult(CodingSendState.Error, errorCode = "send_not_accepted")
 
-        controller.send("follow-up")
+        var rejected = false
+        controller.send("follow-up", onRejected = { rejected = true })
         advanceUntilIdle()
 
         assertEquals(false, controller.state.value.sending)
         assertEquals(true, controller.state.value.generating)
         assertEquals("send_not_accepted", controller.state.value.errorCode)
-        assertEquals("发送失败：send_not_accepted", controller.state.value.composerStatusText)
+        assertEquals("发送失败：电脑没有接受这条消息。", controller.state.value.composerStatusText)
+        assertEquals(true, rejected)
         assertEquals(listOf("first"), controller.state.value.messages.map { it.content })
     }
 
@@ -421,18 +488,22 @@ class CodingConversationControllerTest {
 
     @Test
     fun unknownSendResultDoesNotCallAcceptedOrAutomaticallySendAgain() = runTest {
-        val repository = FakeCodingConversationRepository(initialMessages = emptyList())
-        repository.nextSendResult = CodingSendResult(CodingSendState.Error, errorCode = "request_timeout")
-        val controller = CodingConversationController("session_a", repository, this)
-        var accepted = false
-        controller.send("uncertain") { accepted = true }
-        advanceUntilIdle()
-        assertEquals(false, accepted)
-        assertEquals("send_result_unknown", controller.state.value.errorCode)
-        assertEquals(1, repository.sendCount)
-        controller.reload()
-        advanceUntilIdle()
-        assertEquals(1, repository.sendCount)
+        for (code in listOf("request_timeout", "operation_outcome_unknown")) {
+            val repository = FakeCodingConversationRepository(initialMessages = emptyList())
+            repository.nextSendResult = CodingSendResult(CodingSendState.Error, errorCode = code)
+            val controller = CodingConversationController("session_a", repository, this)
+            var accepted = false
+            var rejected = false
+            controller.send("uncertain", onRejected = { rejected = true }) { accepted = true }
+            advanceUntilIdle()
+            assertEquals(false, accepted)
+            assertEquals(false, rejected)
+            assertEquals("send_result_unknown", controller.state.value.errorCode)
+            assertEquals(1, repository.sendCount)
+            controller.reload()
+            advanceUntilIdle()
+            assertEquals(1, repository.sendCount)
+        }
     }
 
     @Test
@@ -477,7 +548,7 @@ class CodingConversationControllerTest {
         assertEquals(true, state.tailConnected)
         assertEquals(false, state.hasNewMessagesAwayFromBottom)
 
-        repository.emitCurrentSessionUpdated()
+        controller.loadNewer()
         advanceUntilIdle()
 
         assertEquals("tail-1", repository.requestedAfterCursors.last())
@@ -502,6 +573,40 @@ class CodingConversationControllerTest {
         controller.reload()
         advanceUntilIdle()
         assertEquals(null, repository.requestedAnchors.last())
+        controller.stop()
+    }
+
+    @Test
+    fun refreshFollowsTheTailOnlyForAReaderWhoIsStillThereWhenItArrives() = runTest {
+        val first = CodingMessage("message_a", CodingMessageRole.Assistant, "first", null)
+        val repository = FakeCodingConversationRepository(initialMessages = listOf(first))
+        val controller = CodingConversationController("session_a", repository, this)
+        controller.start()
+        advanceUntilIdle()
+        controller.updateReadingAnchor("message_a")
+        controller.updateReaderAtBottom(true)
+        val generation = controller.state.value.scrollToLatestGeneration
+
+        suspend fun TestScope.refresh(newId: String, onItsWay: () -> Unit) {
+            repository.refreshedMessages += CodingMessage(newId, CodingMessageRole.Assistant, newId, null)
+            val gate = CompletableDeferred<Unit>()
+            repository.loadGate = gate
+            repository.emitCurrentSessionUpdated()
+            runCurrent()
+            onItsWay()
+            gate.complete(Unit)
+            advanceUntilIdle()
+            assertEquals(newId, controller.state.value.messages.last().id)
+        }
+
+        refresh("message_b") { controller.updateReaderAtBottom(false) }
+        assertEquals(generation, controller.state.value.scrollToLatestGeneration)
+        assertEquals(true, controller.state.value.hasNewMessagesAwayFromBottom)
+
+        controller.updateReaderAtBottom(true)
+        refresh("message_c") {}
+        assertEquals(generation + 1, controller.state.value.scrollToLatestGeneration)
+        assertEquals(false, controller.state.value.hasNewMessagesAwayFromBottom)
         controller.stop()
     }
 
@@ -602,6 +707,7 @@ class CodingConversationControllerTest {
             return CodingMessagePageResult(
                 state = CodingLoadState.Loaded,
                 items = snapshot,
+                latestAssistantMessageId = snapshot.lastOrNull { it.role == CodingMessageRole.Assistant }?.id,
                 generating = snapshotGenerating,
                 olderCursor = if (pagingSupported) "older-$loadCount" else null,
                 newerCursor = if (pagingSupported) "newer-$loadCount" else null,
@@ -618,6 +724,7 @@ class CodingConversationControllerTest {
             sessionId: String,
             text: String,
             attachments: List<CodingInputAttachment>,
+            operationId: String?,
         ): CodingSendResult {
             sendCount += 1
             sendGate?.let { kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { it.await() } }

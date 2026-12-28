@@ -111,9 +111,13 @@ data class WindowsSettingsDraft(
         models: List<WindowsSettingsModelOption>,
     ): WindowsSettingsDraft {
         val model = models.firstOrNull { it.modelId == modelId } ?: return this
-        val effort = defaults.reasoningEffort.takeIf { it in model.reasoningEfforts }
-            ?: model.defaultReasoningEffort.takeIf { it in model.reasoningEfforts }
-            ?: model.reasoningEfforts.firstOrNull()
+        // Choosing the current model again changes nothing, and no effort ("跟随默认") stays the model's default.
+        if (model.modelId == defaults.modelId) return this
+        val effort = defaults.reasoningEffort?.let { current ->
+            current.takeIf { it in model.reasoningEfforts }
+                ?: model.defaultReasoningEffort.takeIf { it in model.reasoningEfforts }
+                ?: model.reasoningEfforts.firstOrNull()
+        }
         return copy(
             defaults = defaults.copy(
                 modelId = model.modelId,
@@ -172,6 +176,48 @@ data class WindowsSettingsDraft(
             )
         }
     }
+}
+
+/** The three Windows settings sub-pages, each saved on its own. */
+enum class WindowsSettingsSection {
+    Defaults,
+    CustomApproval,
+    Official,
+}
+
+/** This draft with [section] taken from [source]. */
+fun WindowsSettingsDraft.withSection(section: WindowsSettingsSection, source: WindowsSettingsDraft): WindowsSettingsDraft {
+    return when (section) {
+        WindowsSettingsSection.Defaults -> copy(defaults = source.defaults)
+        WindowsSettingsSection.CustomApproval -> copy(customApproval = source.customApproval)
+        WindowsSettingsSection.Official -> copy(official = source.official)
+    }
+}
+
+/**
+ * The draft after [savedSection] was saved: that section and every section without unsaved edits (compared with
+ * [previousSnapshot]) take the computer's new values in [saved]; a section edited on another page keeps its edits.
+ */
+fun WindowsSettingsDraft.rebasedOnto(
+    previousSnapshot: WindowsSettingsSnapshot,
+    saved: WindowsSettingsDraft,
+    savedSection: WindowsSettingsSection,
+): WindowsSettingsDraft {
+    val original = WindowsSettingsDraft.from(previousSnapshot)
+    fun keeps(section: WindowsSettingsSection, edited: Boolean) = section != savedSection && edited
+    return WindowsSettingsDraft(
+        defaults = if (keeps(WindowsSettingsSection.Defaults, defaults != original.defaults)) defaults else saved.defaults,
+        customApproval = if (keeps(WindowsSettingsSection.CustomApproval, customApproval != original.customApproval)) {
+            customApproval
+        } else {
+            saved.customApproval
+        },
+        official = if (keeps(WindowsSettingsSection.Official, official != original.official) && saved.official != null) {
+            official
+        } else {
+            saved.official
+        },
+    )
 }
 
 object WindowsOfficialChoices {

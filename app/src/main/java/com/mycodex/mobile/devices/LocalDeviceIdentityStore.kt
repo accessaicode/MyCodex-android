@@ -6,7 +6,6 @@ import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import androidx.annotation.RequiresApi
-import com.mycodex.mobile.security.ProtocolValidation
 import com.mycodex.mobile.security.SecureRemoteCrypto
 import java.security.KeyPairGenerator
 import java.security.KeyStore
@@ -57,18 +56,30 @@ internal class DeviceIdentityException(
 ) : IllegalStateException(code, cause) {
     companion object {
         const val SECURITY_UNAVAILABLE = "device_security_unavailable"
+        /** The keys this phone registered are gone; only a new sign-in can register replacements. */
+        const val IDENTITY_MISSING = "device_identity_missing"
     }
 }
 
-class LocalDeviceIdentityStore(context: Context) {
+/** The phone's signing and agreement identity as Cloud and the relay handshake use it. */
+interface DeviceIdentitySource {
+    /**
+     * Returns the stored identity. With [allowCreation] an incomplete identity is replaced by a new one, which only a
+     * sign-in may do: Cloud registers keys at sign-in, so a session or saved target would no longer match new keys.
+     */
+    fun load(allowCreation: Boolean = true): LocalDeviceIdentity
+    fun sign(transcript: ByteArray): ByteArray
+}
+
+class LocalDeviceIdentityStore(context: Context) : DeviceIdentitySource {
     private val contentResolver = context.contentResolver
     private val preferences = context.getSharedPreferences("local_device_identity", Context.MODE_PRIVATE)
     private val wrappedAgreementKeys = WrappedAgreementKeyStore(context)
 
-    fun load(): LocalDeviceIdentity {
+    override fun load(allowCreation: Boolean): LocalDeviceIdentity {
         return try {
             synchronized(IDENTITY_LOCK) {
-                loadOrCreate()
+                loadOrCreate(allowCreation)
             }
         } catch (error: DeviceIdentityException) {
             throw error
@@ -77,10 +88,10 @@ class LocalDeviceIdentityStore(context: Context) {
         }
     }
 
-    private fun loadOrCreate(allowCreate: Boolean = true): LocalDeviceIdentity {
+    private fun loadOrCreate(allowCreation: Boolean): LocalDeviceIdentity {
         val keyStore = loadKeyStore()
         val existingDeviceId = preferences.getString(KEY_DEVICE_ID, null)
-            ?.takeIf { ProtocolValidation.UUID_PATTERN.matches(it) }
+            ?.takeIf { UUID_PATTERN.matches(it) }
         val existingBackend = selectExistingAgreementKeyBackend(
             apiLevel = Build.VERSION.SDK_INT,
             wrappedExists = wrappedAgreementKeys.exists(),
@@ -97,7 +108,8 @@ class LocalDeviceIdentityStore(context: Context) {
             deviceId = checkNotNull(existingDeviceId)
             backend = checkNotNull(existingBackend)
         } else {
-            check(allowCreate) { "Secure remote identity is incomplete" }
+            // Keep what is left for a later sign-in to replace; recreating here would strand the signed-in session.
+            if (!allowCreation) throw DeviceIdentityException(DeviceIdentityException.IDENTITY_MISSING)
             resetIdentity(keyStore)
             deviceId = UUID.randomUUID().toString()
             backend = selectNewAgreementKeyBackend(Build.VERSION.SDK_INT)
@@ -125,38 +137,13 @@ class LocalDeviceIdentityStore(context: Context) {
         )
     }
 
-    fun sign(transcript: ByteArray): ByteArray {
+    override fun sign(transcript: ByteArray): ByteArray {
         return try {
             synchronized(IDENTITY_LOCK) {
                 val entry = loadKeyStore().getEntry(SIGNING_ALIAS, null) as? KeyStore.PrivateKeyEntry
                     ?: throw IllegalStateException("Secure remote signing key is unavailable")
                 SecureRemoteCrypto.signRawEcdsa(entry.privateKey, transcript)
             }
-        } catch (error: Exception) {
-            throw DeviceIdentityException(DeviceIdentityException.SECURITY_UNAVAILABLE, error)
-        }
-    }
-
-    fun deriveAgreement(peerPublicKey: ByteArray): ByteArray {
-        return try {
-            synchronized(IDENTITY_LOCK) {
-                // Never create here: a new identity mid-pairing would not match the public key already in the claim.
-                val identity = loadOrCreate(allowCreate = false)
-                if (wrappedAgreementKeys.exists()) {
-                    wrappedAgreementKeys.deriveAgreement(
-                        identity.deviceId,
-                        identity.keyVersion,
-                        peerPublicKey,
-                    )
-                } else {
-                    val entry = loadKeyStore().getEntry(AGREEMENT_ALIAS, null)
-                        as? KeyStore.PrivateKeyEntry
-                        ?: throw IllegalStateException("Secure remote agreement key is unavailable")
-                    SecureRemoteCrypto.deriveAgreement(entry.privateKey, peerPublicKey)
-                }
-            }
-        } catch (error: DeviceIdentityException) {
-            throw error
         } catch (error: Exception) {
             throw DeviceIdentityException(DeviceIdentityException.SECURITY_UNAVAILABLE, error)
         }
@@ -259,6 +246,7 @@ class LocalDeviceIdentityStore(context: Context) {
     }
 
     private companion object {
+        val UUID_PATTERN = Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
         val IDENTITY_LOCK = Any()
         const val ANDROID_KEY_STORE = "AndroidKeyStore"
         const val P256_CURVE = "secp256r1"

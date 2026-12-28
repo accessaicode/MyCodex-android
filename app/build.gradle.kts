@@ -5,7 +5,8 @@ plugins {
   alias(libs.plugins.compose.compiler)
 }
 
-val releaseSigningPropertiesFile = rootProject.file("app/signing/release-signing.properties")
+val signingBase = if (file("signing/release-signing.properties").isFile) projectDir else rootProject.projectDir
+val releaseSigningPropertiesFile = signingBase.resolve("signing/release-signing.properties")
 val releaseSigningProperties = Properties().apply {
     if (releaseSigningPropertiesFile.isFile) {
         releaseSigningPropertiesFile.inputStream().use(::load)
@@ -28,6 +29,31 @@ val myCodexVersionName = versionProperties.getProperty("VERSION_NAME")
     ?: error("VERSION_NAME must not be empty")
 val myCodexUpdateManifestUrl =
     "https://api.gitcode.com/api/v5/repos/gcw_SpGZ48lW/mycodex-updates/releases/updates-android-stable/attach_files/android-stable.json/download"
+// Release builds are stable-channel builds, so they must talk to the production cloud. Building a release against
+// another origin needs -PmycodexAllowNonProductionApiOrigin=true; the manifest generator applies the same rule.
+val productionCloudApiOrigin = "https://api.mycodex.zdyi.net"
+val releaseCloudApiOrigin = providers.gradleProperty("mycodexApiOrigin").getOrElse(productionCloudApiOrigin)
+val allowNonProductionCloudApiOrigin =
+    providers.gradleProperty("mycodexAllowNonProductionApiOrigin").getOrElse("false").toBoolean()
+val verifyReleaseCloudApiOrigin = tasks.register("verifyReleaseCloudApiOrigin") {
+    group = "verification"
+    description = "Fails release builds whose cloud API origin is not the production origin."
+    val origin = releaseCloudApiOrigin
+    val production = productionCloudApiOrigin
+    val allowNonProduction = allowNonProductionCloudApiOrigin
+    doLast {
+        if (origin.trimEnd('/') != production && !allowNonProduction) {
+            throw GradleException(
+                "Release builds must use the production cloud origin $production, but mycodexApiOrigin is $origin. " +
+                    "Pass -PmycodexAllowNonProductionApiOrigin=true only for a deliberate non-production release build.",
+            )
+        }
+        if (origin.trimEnd('/') != production) {
+            logger.warn("Building a release APK against the non-production cloud origin $origin.")
+        }
+    }
+}
+tasks.named { it == "preReleaseBuild" }.configureEach { dependsOn(verifyReleaseCloudApiOrigin) }
 
 android {
     namespace = "com.mycodex.mobile"
@@ -46,14 +72,23 @@ android {
         create("officialRelease") {
             storeFile = releaseSigningProperties.getProperty("storeFile")
                 ?.takeIf(String::isNotBlank)
-                ?.let(::file)
+                ?.let(signingBase::resolve)
             storePassword = releaseSigningProperties.getProperty("storePassword")
             keyAlias = releaseSigningProperties.getProperty("keyAlias")
             keyPassword = releaseSigningProperties.getProperty("keyPassword")
         }
     }
     buildTypes {
+        debug {
+            applicationIdSuffix = ".dev"
+            resValue("string", "cloud_environment", "development")
+            resValue("string", "cloud_api_origin", providers.gradleProperty("mycodexDevApiOrigin").getOrElse("http://127.0.0.1:2018"))
+            // The .dev application ID cannot be replaced by the stable APK, so debug builds do not check for updates.
+            resValue("string", "update_manifest_url", "")
+        }
         release {
+            resValue("string", "cloud_environment", "production")
+            resValue("string", "cloud_api_origin", releaseCloudApiOrigin)
             isMinifyEnabled = false
             signingConfig = signingConfigs.getByName("officialRelease")
         }

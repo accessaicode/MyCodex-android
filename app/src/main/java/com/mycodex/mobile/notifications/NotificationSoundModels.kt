@@ -16,6 +16,13 @@ internal enum class NotificationSoundCue {
     MessageSent,
 }
 
+internal fun NotificationSoundSettings.enabled(cue: NotificationSoundCue): Boolean = when (cue) {
+    NotificationSoundCue.TurnCompleted -> turnCompletedEnabled
+    NotificationSoundCue.SubAgentCompleted -> subAgentCompletedEnabled
+    NotificationSoundCue.ApprovalRequested -> approvalRequestedEnabled
+    NotificationSoundCue.MessageSent -> messageSentEnabled
+}
+
 internal object NotificationSoundEventPolicy {
     fun cueFor(
         event: RemoteEventPayload,
@@ -24,21 +31,19 @@ internal object NotificationSoundEventPolicy {
         // Approvals and questions share one cue and switch, matching the Windows client.
         "approval.requested",
         "tool.input.requested",
+        "plan.execution.requested",
         -> NotificationSoundCue.ApprovalRequested
-            .takeIf { settings.approvalRequestedEnabled }
 
         "coding.message.completed",
         "office.message.completed",
         -> if (event.payload.optBoolean("isSubAgent", false)) {
             NotificationSoundCue.SubAgentCompleted
-                .takeIf { settings.subAgentCompletedEnabled }
         } else {
             NotificationSoundCue.TurnCompleted
-                .takeIf { settings.turnCompletedEnabled }
         }
 
         else -> null
-    }
+    }?.takeIf(settings::enabled)
 }
 
 internal fun NotificationSoundSettings.withCueEnabled(
@@ -62,7 +67,7 @@ internal class NotificationSoundEventDeduplicator(
             ?: event.operationId?.takeIf(String::isNotBlank)
             ?: event.requestId?.takeIf(String::isNotBlank)
             ?: return true
-        val key = "${event.eventType}:$identity"
+        val key = "${event.eventType}:${event.payload.optString("sessionId")}:$identity"
         if (!recentKeys.add(key)) {
             return false
         }

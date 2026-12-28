@@ -28,14 +28,12 @@ class ChatTransientStatusSourceContractTest {
     fun successfulOperationReceiptsDoNotRemainInContentAreas() {
         val appSource = readProjectFile("src/main/java/com/mycodex/mobile/MyCodexApp.kt")
         val screensSource = readProjectFile("src/main/java/com/mycodex/mobile/coding/CodingScreens.kt")
-        val deviceSource = readProjectFile("src/main/java/com/mycodex/mobile/devices/DeviceScreens.kt")
 
         assertFalse(appSource.contains("已创建。"))
         assertFalse(screensSource.contains("operationResult.statusText"))
         assertFalse(screensSource.contains("updateResult.statusText"))
         assertFalse(screensSource.contains("会话标题未更改。"))
         assertFalse(screensSource.contains("会话设置已更新。"))
-        assertFalse(deviceSource.contains("连接测试成功，"))
     }
 
     private fun readProjectFile(relativePath: String): String {

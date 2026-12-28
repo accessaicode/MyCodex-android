@@ -115,9 +115,17 @@ class ThemeColorContrastTest {
                 "device card" to (scheme.onPrimaryContainer.argb() to scheme.primaryContainer.argb()),
                 "group title" to (scheme.onSurface.argb() to scheme.surfaceContainerLow.argb()),
                 "group body" to (scheme.onSurfaceVariant.argb() to scheme.surfaceContainerLow.argb()),
+                "group destructive row" to (scheme.error.argb() to scheme.surfaceContainer.argb()),
+                "group row" to (scheme.onSurface.argb() to scheme.surfaceContainer.argb()),
+                "dialog destructive button" to (scheme.error.argb() to scheme.surfaceContainerHigh.argb()),
+                "assistant message" to (scheme.onSurface.argb() to scheme.surface.argb()),
+                "request details" to (scheme.onSurface.argb() to scheme.surfaceContainerHighest.argb()),
             ).forEach { (role, colors) ->
                 assertContrast("$name $role", colors.first, colors.second)
             }
+            assertContrast("$name radio button", scheme.onSurfaceVariant.argb(), scheme.surfaceContainer.argb(), 3.0)
+            assertContrast("$name composer edge", scheme.outline.argb(), scheme.surface.argb(), 3.0)
+            assertContrast("$name composer focus", scheme.primary.argb(), scheme.surfaceContainer.argb(), 3.0)
             assertContrast(
                 "$name selected tab icon",
                 scheme.primary.argb(),

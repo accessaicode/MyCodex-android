@@ -2,12 +2,9 @@ package com.mycodex.mobile.devices
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
-import com.mycodex.mobile.security.SecureRemoteCrypto
 import java.io.File
 import java.io.RandomAccessFile
-import java.security.KeyPairGenerator
 import java.security.KeyStore
-import java.security.spec.ECGenParameterSpec
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -21,26 +18,13 @@ class WrappedAgreementKeyStoreTest {
     private val store = WrappedAgreementKeyStore(context, fileName, wrappingAlias)
 
     @Test
-    fun encryptedPrivateKeyReloadsAndDerivesTheSameSecret() {
+    fun encryptedPrivateKeyReloadsWithItsOriginalPublicKey() {
         store.delete()
         try {
             val publicKey = store.create(DEVICE_ID, KEY_VERSION)
-            val peer = KeyPairGenerator.getInstance("EC").apply {
-                initialize(ECGenParameterSpec("secp256r1"))
-            }.generateKeyPair()
-
             assertTrue(store.exists())
             assertTrue(store.isUsable(DEVICE_ID, KEY_VERSION))
             assertArrayEquals(publicKey, store.loadPublicKey(DEVICE_ID, KEY_VERSION))
-            assertArrayEquals(
-                SecureRemoteCrypto.deriveAgreement(peer.private, publicKey),
-                store.deriveAgreement(
-                    DEVICE_ID,
-                    KEY_VERSION,
-                    SecureRemoteCrypto.encodeP256PublicKey(peer.public),
-                ),
-            )
-
             val wrappingKey = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
                 .getKey(wrappingAlias, null)
             assertNull(wrappingKey.encoded)

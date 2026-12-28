@@ -6,19 +6,19 @@ import java.net.URI
 import java.time.Instant
 import java.time.format.DateTimeParseException
 
-internal class AndroidUpdateManifestParser {
+internal class AndroidUpdateManifestParser(private val channel: String = "stable", private val applicationId: String = UPDATE_APPLICATION_ID) {
     fun parse(bytes: ByteArray): AndroidUpdateManifest {
         require(bytes.isNotEmpty() && bytes.size <= MAX_MANIFEST_BYTES) { "manifest_size" }
         val text = bytes.toString(Charsets.UTF_8)
         try {
             val root = JSONObject(text)
             require(root.typedString("schemaVersion") == "1") { "schema" }
-            require(root.typedString("channel") == STABLE_CHANNEL) { "channel" }
+            require(root.typedString("channel") == channel) { "channel" }
             val generatedAt = root.typedString("generatedAt")
             requireUtc(generatedAt)
             val base = validateBaseUrl(root.typedString("packageBaseUrl"))
             val appJson = root.typedObject("app")
-            require(appJson.typedString("applicationId") == UPDATE_APPLICATION_ID) { "application_id" }
+            require(appJson.typedString("applicationId") == applicationId) { "application_id" }
             val versionCode = appJson.typedLong("versionCode")
             require(versionCode in 1..Int.MAX_VALUE.toLong()) { "version_code" }
             val versionName = appJson.typedString("versionName").trim()
@@ -42,7 +42,7 @@ internal class AndroidUpdateManifestParser {
             val size = assetJson.typedLong("size")
             require(size in 1..MAX_APK_BYTES) { "asset_size" }
             val release = AndroidUpdateAppRelease(
-                applicationId = UPDATE_APPLICATION_ID,
+                applicationId = applicationId,
                 versionCode = versionCode,
                 versionName = versionName,
                 minimumAndroidApi = minimumApi,
@@ -50,7 +50,7 @@ internal class AndroidUpdateManifestParser {
                 releaseNotes = LocalizedReleaseNotes(zhCn, enUs),
                 asset = AndroidUpdateAsset(assetUrl, fileName, sha256, size),
             )
-            return AndroidUpdateManifest(STABLE_CHANNEL, generatedAt, base, release, text)
+            return AndroidUpdateManifest(channel, generatedAt, base, release, text)
         } catch (error: JSONException) {
             throw IllegalArgumentException("manifest_json", error)
         }
@@ -95,7 +95,6 @@ internal class AndroidUpdateManifestParser {
                 !value.contains('\\')
 
         private val SAFE_APK_FILE_NAME = Regex("^[A-Za-z0-9._-]+\\.apk$")
-        private const val STABLE_CHANNEL = "stable"
     }
 }
 

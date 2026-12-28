@@ -112,12 +112,6 @@ object SecureRemoteCrypto {
             .array()
     }
 
-    fun pairingCode(claimPlaintext: ByteArray): String {
-        val digest = sha256(SecureRemoteTranscript.pairingCodeTranscript(claimPlaintext))
-        val value = (ByteBuffer.wrap(digest, 0, 4).int.toLong() and 0xffffffffL) % 1_000_000L
-        return value.toString().padStart(6, '0')
-    }
-
     fun encodeP256PublicKey(publicKey: PublicKey): ByteArray {
         val ecPublicKey = publicKey as? ECPublicKey
             ?: throw IllegalArgumentException("Expected an EC public key")

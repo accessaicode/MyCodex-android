@@ -3,6 +3,7 @@ package com.mycodex.mobile.settings
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.mycodex.mobile.coding.remoteErrorText
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -87,7 +88,7 @@ class WindowsSettingsController(
 
             mutableState.value = mutableState.value.copy(
                 loading = false,
-                errorText = "加载失败：${result.errorCode ?: result.state.name.lowercase()}",
+                errorText = "加载失败：${remoteErrorText(result.errorCode ?: result.state.name.lowercase())}",
             )
         }
     }
@@ -150,18 +151,33 @@ class WindowsSettingsController(
     }
 
     fun saveDefaults(onSaved: () -> Unit) {
-        save({ draft, snapshot -> draft.defaultsUpdate(snapshot) }, onSaved)
+        save(WindowsSettingsSection.Defaults, { draft, snapshot -> draft.defaultsUpdate(snapshot) }, onSaved)
     }
 
     fun saveCustomApproval(onSaved: () -> Unit) {
-        save({ draft, snapshot -> draft.customApprovalUpdate(snapshot) }, onSaved)
+        save(WindowsSettingsSection.CustomApproval, { draft, snapshot -> draft.customApprovalUpdate(snapshot) }, onSaved)
     }
 
     fun saveOfficial(onSaved: () -> Unit) {
-        save({ draft, snapshot -> draft.officialUpdate(snapshot) }, onSaved)
+        save(WindowsSettingsSection.Official, { draft, snapshot -> draft.officialUpdate(snapshot) }, onSaved)
+    }
+
+    /**
+     * Drops unsaved edits of one sub-page, so leaving it without saving (Back) starts it from the computer's values
+     * next time. A save in progress is left alone; its result replaces the section anyway.
+     */
+    fun discardDraft(section: WindowsSettingsSection) {
+        val current = mutableState.value
+        val snapshot = current.snapshot ?: return
+        val draft = current.draft ?: return
+        if (current.saving) return
+        if (section == WindowsSettingsSection.CustomApproval) prefixEditor = null
+        val reset = draft.withSection(section, WindowsSettingsDraft.from(snapshot))
+        if (reset != draft) mutableState.value = current.copy(draft = reset, errorText = null)
     }
 
     private fun save(
+        section: WindowsSettingsSection,
         buildUpdate: (WindowsSettingsDraft, WindowsSettingsSnapshot) -> WindowsSettingsUpdate?,
         onSaved: () -> Unit,
     ) {
@@ -185,9 +201,17 @@ class WindowsSettingsController(
             )
             val result = repository.update(update)
             if (result.state == WindowsSettingsUpdateState.Completed && result.settings != null) {
+                // Only the saved section takes the computer's new values; unsaved edits on the other pages stay.
+                val saved = WindowsSettingsDraft.from(result.settings)
+                val previousSnapshot = mutableState.value.snapshot
+                val previousDraft = mutableState.value.draft
                 mutableState.value = WindowsSettingsUiState(
                     snapshot = result.settings,
-                    draft = WindowsSettingsDraft.from(result.settings),
+                    draft = if (previousSnapshot != null && previousDraft != null) {
+                        previousDraft.rebasedOnto(previousSnapshot, saved, section)
+                    } else {
+                        saved
+                    },
                 )
                 (completionListener ?: onSaved).invoke()
                 return@launch
@@ -195,7 +219,7 @@ class WindowsSettingsController(
 
             mutableState.value = mutableState.value.copy(
                 saving = false,
-                errorText = "保存失败：${result.errorCode ?: result.state.name.lowercase()}",
+                errorText = "保存失败：${remoteErrorText(result.errorCode ?: result.state.name.lowercase())}",
             )
         }
     }

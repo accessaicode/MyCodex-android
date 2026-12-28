@@ -154,7 +154,7 @@ class WindowsSettingsControllerTest {
         advanceUntilIdle()
 
         assertSame(editedDraft, controller.state.value.draft)
-        assertEquals("保存失败：write_lock_denied", controller.state.value.errorText)
+        assertEquals("保存失败：另一台设备正在操作这台电脑，请稍后重试。", controller.state.value.errorText)
         assertFalse(controller.state.value.saving)
     }
 

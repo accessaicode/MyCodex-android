@@ -1,9 +1,7 @@
 package com.mycodex.mobile.relay
 
-import com.mycodex.mobile.devices.ManagedDevice
 import kotlinx.coroutines.flow.Flow
 import org.json.JSONObject
-import java.net.URLEncoder
 import java.util.UUID
 
 data class RemoteCommandPayload(
@@ -21,10 +19,15 @@ data class RemoteEventPayload(
     val eventType: String,
     val payload: JSONObject = JSONObject(),
     val errorCode: String? = null,
+    val replayed: Boolean = false,
+    val sourceVersion: Int? = null,
 )
 
 interface RemoteCommandGateway {
     suspend fun sendCommand(command: RemoteCommandPayload): RemoteEventPayload?
+
+    /** Forgets the operation ID kept for an uncertain write once the app knows it landed; see [PendingRemoteWrites.forget]. */
+    fun forgetPendingWrite(command: RemoteCommandPayload) = Unit
 }
 
 interface RemoteEventSource {
@@ -40,8 +43,8 @@ internal fun pendingInteractionEvents(event: RemoteEventPayload?): List<RemoteEv
         // A newer Windows build may list interaction kinds this app does not handle yet; skip them.
         if (type !in PendingInteractionRequestedTypes) return@mapNotNull null
         RemoteEventPayload(
-            item.optString("requestId").takeIf { it.isNotBlank() },
-            item.optString("operationId").takeIf { it.isNotBlank() },
+            item.nonBlankString("requestId"),
+            item.nonBlankString("operationId"),
             type,
             item.getJSONObject("payload"),
         )
@@ -50,7 +53,12 @@ internal fun pendingInteractionEvents(event: RemoteEventPayload?): List<RemoteEv
 
 internal val PendingInteractionRequestedTypes = setOf("approval.requested", "tool.input.requested", "plan.execution.requested")
 
-internal fun RemoteEventPayload.interactionRequestId(): String = payload.optString("requestId").ifBlank { requestId.orEmpty() }
+internal fun JSONObject.nonBlankString(name: String): String? = (opt(name) as? String)?.takeIf { it.isNotBlank() }
+
+internal fun RemoteEventPayload.finishedTurnKey(): String? =
+    payload.nonBlankString("turnId") ?: operationId?.takeIf(String::isNotBlank) ?: payload.nonBlankString("messageId")
+
+internal fun RemoteEventPayload.interactionRequestId(): String = payload.nonBlankString("requestId") ?: requestId.orEmpty()
 
 /** Serializes live completions and snapshot replay; tombstones last only for one refresh. */
 internal class PendingInteractionReplay {
@@ -80,20 +88,6 @@ internal class PendingInteractionReplay {
     }
 
     private fun key(event: RemoteEventPayload): String = event.eventType.substringBeforeLast('.') + ":" + event.interactionRequestId()
-}
-
-internal object RelayRemoteEnvelopeFactory {
-    fun buildWebSocketUrl(device: ManagedDevice): String {
-        return "wss://${device.relayHost}:${device.relayPort}/v1/ws" +
-            "?connection=device" +
-            "&tenantId=${query(device.tenantId)}" +
-            "&hostId=${query(device.hostId)}" +
-            "&deviceId=${query(device.deviceId)}"
-    }
-
-    private fun query(value: String): String {
-        return URLEncoder.encode(value, Charsets.UTF_8.name())
-    }
 }
 
 internal fun newRemoteRequestId(): String {

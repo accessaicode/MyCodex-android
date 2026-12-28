@@ -15,8 +15,9 @@ class CodingMessagePagingAccessibilityTest {
         assertTrue(screen.contains("LaunchedEffect(state.pendingPagingViewportRestore)"))
         assertTrue(screen.contains("listState.scrollToItem(targetIndex, restore.scrollOffset)"))
         assertTrue(screen.indexOf("listState.scrollToItem(targetIndex, restore.scrollOffset)") < screen.indexOf("controller.onPagingViewportRestored"))
-        assertTrue(screen.contains("state.restoreFocusMessageId == message.id"))
-        assertTrue(screen.contains("controller::onPagingFocusRestored"))
+        assertTrue(screen.contains("(returnFocusMessageId ?: state.restoreFocusMessageId) == message.id"))
+        assertTrue(screen.contains("onFocusRestored = { onPagingFocusRestored(message.id) }"))
+        assertTrue(screen.contains("controller.onPagingFocusRestored(id)"))
         assertTrue(native.contains("AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS"))
         assertTrue(!screen.contains("onFocusChanged = { controller.load"))
     }

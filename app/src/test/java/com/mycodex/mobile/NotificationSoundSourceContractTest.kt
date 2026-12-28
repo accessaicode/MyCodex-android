@@ -1,6 +1,7 @@
 package com.mycodex.mobile
 
 import java.io.File
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -13,8 +14,11 @@ class NotificationSoundSourceContractTest {
         assertTrue(source.contains("local_sound_subagent_completed"))
         assertTrue(source.contains("local_sound_approval_requested"))
         assertTrue(source.contains("local_sound_message_sent"))
-        assertTrue(source.contains("val stateText = if (enabled) \"已开启\" else \"已关闭\""))
-        assertTrue(source.contains("contentDescription = \"\$title，\$stateText\""))
+        assertEquals(4, "updateSoundSetting\\(NotificationSoundCue\\.\\w+, it\\)".toRegex().findAll(source).count())
+        val row = readProjectFile("src/main/java/com/mycodex/mobile/SettingsUi.kt")
+            .substringAfter("internal fun AppSwitchRow(").substringBefore("@Composable")
+        assertTrue(row.contains("role = Role.Switch"))
+        assertTrue(row.contains("Modifier.clearAndSetSemantics {}"))
     }
 
     @Test
@@ -43,12 +47,10 @@ class NotificationSoundSourceContractTest {
     fun sentCueRunsOnlyAfterSendIsAccepted() {
         val source = readProjectFile("src/main/java/com/mycodex/mobile/coding/CodingScreens.kt")
 
-        assertTrue(
-            Regex(
-                """controller\.send\(submittedText, attachments\) \{\s*""" +
-                    """draft\.clearAccepted\(submittedText, attachments\)\s*onMessageSent\(\)""",
-            ).containsMatchIn(source),
-        )
+        val accepted = source.substringAfter("onAccepted = {").substringBefore("}")
+        assertTrue(accepted.contains("draft.clearAccepted(submittedText, attachments)"))
+        assertTrue(accepted.contains("onMessageSent()"))
+        assertEquals(1, "onMessageSent()".toRegex(RegexOption.LITERAL).findAll(source).count())
     }
 
     private fun readProjectFile(relativePath: String): String {

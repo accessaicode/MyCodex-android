@@ -9,6 +9,9 @@
     <item name="accessibility_action_copy_message" type="id" />
     <item name="accessibility_action_fork_from_turn" type="id" />
     <item name="accessibility_action_read_full_message" type="id" />
+    <item name="accessibility_action_session_statistics" type="id" />
+    <item name="accessibility_action_session_goal" type="id" />
     <item name="tag_native_text_watcher" type="id" />
     <item name="tag_native_focus_generation" type="id" />
+    <item name="tag_native_selected" type="id" />
 </resources>

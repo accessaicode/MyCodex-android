@@ -10,22 +10,25 @@ class WindowsSettingsSourceContractTest {
     fun appWiresFourScreensProfileEntryAndBackFocusTargets() {
         val source = readProjectFile("src/main/java/com/mycodex/mobile/MyCodexApp.kt")
         val automaticLoadEffect = source
-            .substringAfter("LaunchedEffect(activeScreen, currentDevice?.id)")
-            .substringBefore("LaunchedEffect(activeScreen, codingSessionId")
+            .substringAfter("LaunchedEffect(activeScreen, currentDevice?.id, windowsSettingsController, canOperate)")
+            .substringBefore("LaunchedEffect(")
 
         assertTrue(source.contains("AppScreen.WindowsSettings"))
         assertTrue(source.contains("AppScreen.WindowsDefaultsSettings"))
         assertTrue(source.contains("AppScreen.WindowsCustomApprovalSettings"))
         assertTrue(source.contains("AppScreen.WindowsOfficialSettings"))
-        assertTrue(source.contains("ProfileWindowsSettings"))
-        assertTrue(source.contains("profile_windows_settings_row"))
+        val drawer = readProjectFile("src/main/java/com/mycodex/mobile/WorkspaceNavigation.kt")
+        assertTrue(drawer.contains("onPage(AppScreen.WindowsSettings)"))
         assertTrue(source.contains("WindowsSettingsFocusTarget.Defaults"))
         assertTrue(source.contains("WindowsSettingsFocusTarget.CustomApproval"))
         assertTrue(source.contains("WindowsSettingsFocusTarget.Official"))
         assertTrue(source.contains("WindowsSettingsViewModel"))
         assertTrue(source.contains("viewModel("))
         assertTrue(source.contains("WindowsSettingsRepository(codingConnectionManager)"))
-        assertTrue(source.contains("if (activeScreen == AppScreen.WindowsSettings.name)"))
+        for (page in listOf("WindowsSettings", "WindowsDefaultsSettings", "WindowsCustomApprovalSettings", "WindowsOfficialSettings")) {
+            assertTrue(automaticLoadEffect.contains("AppScreen.$page.name"))
+        }
+        assertTrue(automaticLoadEffect.contains("if (canOperate) windowsSettingsController.loadIfNeeded()"))
         assertTrue(automaticLoadEffect.contains("windowsSettingsController.loadIfNeeded()"))
         assertFalse(automaticLoadEffect.contains("windowsSettingsController.load()"))
         assertTrue(source.contains("onReload = { windowsSettingsController.load() }"))
@@ -76,10 +79,15 @@ class WindowsSettingsSourceContractTest {
             .substringBefore("private fun WindowsApprovalMode.displayName")
 
         assertTrue(source.contains("FastModeSwitchRow("))
-        assertTrue(fastModeRow.contains("Switch("))
-        assertTrue(fastModeRow.contains("role = Role.Switch"))
-        assertTrue(fastModeRow.contains("stateDescription"))
-        assertTrue(fastModeRow.contains("Modifier.clearAndSetSemantics {}"))
+        assertTrue(fastModeRow.contains("AppSwitchRow("))
+        val switchRow = readProjectFile("src/main/java/com/mycodex/mobile/SettingsUi.kt")
+            .substringAfter("internal fun AppSwitchRow(").substringBefore("@Composable")
+        assertTrue(switchRow.contains("Switch("))
+        assertTrue(switchRow.contains("role = Role.Switch"))
+        // TalkBack reads the switch's own state; no extra "已启用/已关闭" state text.
+        assertFalse(fastModeRow.contains("stateDescription"))
+        assertFalse(switchRow.contains("stateDescription"))
+        assertTrue(switchRow.contains("Modifier.clearAndSetSemantics {}"))
         assertFalse(officialDialogs.contains("ServiceTier"))
         assertFalse(source.contains("OfficialDialog.ServiceTier -> OptionalStringDialog("))
     }

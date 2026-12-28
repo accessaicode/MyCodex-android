@@ -1,6 +1,9 @@
 package com.mycodex.mobile.coding
 
 import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeParseException
+import java.time.temporal.ChronoUnit
 
 enum class CodingLoadState {
     Loaded,
@@ -260,7 +263,6 @@ data class CodingConversationState(
     val tailConnected: Boolean = true,
     val latestAssistantMessageId: String? = null,
     val pagingSupported: Boolean = false,
-    val legacyLimited: Boolean = false,
     val pendingPagingViewportRestore: CodingPagingViewportRestore? = null,
     val pagingViewportRestoreGeneration: Long = 0L,
     val restoreFocusMessageId: String? = null,
@@ -268,6 +270,8 @@ data class CodingConversationState(
     val scrollToLatestGeneration: Long = 0L,
     val needsRetryLatest: Boolean = false,
     val composerStatusText: String? = null,
+    /** Why the last history load failed while messages are already shown (paging, refresh or going to the latest). */
+    val historyErrorText: String? = null,
     val errorCode: String? = null,
 )
 
@@ -338,6 +342,8 @@ data class CodingMessagePageResult(
     val hasNewer: Boolean = false,
     val tailConnected: Boolean = true,
     val latestAssistantMessageId: String? = null,
+    /** The newest message of the whole conversation, which the host names even on pages that do not reach it. */
+    val tailMessageId: String? = null,
     val historyRevision: String? = null,
     val anchorFound: Boolean = true,
     val resolvedAnchorMessageId: String? = null,
@@ -363,17 +369,41 @@ data class CodingMessageOperationPreview(
     val trimTurnsAfterTurn: Int = 0,
 )
 
-const val CollapsedMessageMaxLines = 6
-private const val CollapsibleMessageCharacterThreshold = 120
+/** How long a message must be before it is folded, and how much of it stays visible then. */
+private enum class MessageFolding(val characters: Int, val lineBreaks: Int, val visibleLines: Int) {
+    Conversation(characters = 600, lineBreaks = 16, visibleLines = 12),
+    /** Tool and system messages are background detail and stay compact. */
+    Activity(characters = 120, lineBreaks = 6, visibleLines = 6),
+}
+
+private val CodingMessageRole.folding: MessageFolding
+    get() = when (this) {
+        CodingMessageRole.User, CodingMessageRole.Assistant -> MessageFolding.Conversation
+        CodingMessageRole.System, CodingMessageRole.Tool, CodingMessageRole.Unknown -> MessageFolding.Activity
+    }
+
+/** Shown while it is unknown whether a timed-out send reached the computer. */
+const val UncertainSendStatusText = "发送结果待确认，请查看此设备的最新历史后再决定是否发送。"
+
+/** Shown with a message whose listed content is only the host's preview of a longer message. */
+const val TruncatedMessageNoticeText = "仅显示开头"
+
+/** Appended to copied text of a truncated message, so a paste never passes for the whole message. */
+const val TruncatedMessageCopyNoticeText = "（以上仅为开头部分，不是完整内容。）"
 
 fun CodingMessage.accessibilityText(): String {
-    return "${role.displayName()}：$content"
+    val text = "${role.displayName()}：$content"
+    return if (contentTruncated) "$text。$TruncatedMessageNoticeText" else text
 }
 
-fun shouldCollapseMessageContent(content: String): Boolean {
-    return content.length > CollapsibleMessageCharacterThreshold ||
-        content.count { it == '\n' } >= CollapsedMessageMaxLines
-}
+/** What "复制" puts on the clipboard: the loaded text, marked when it is only the beginning of the message. */
+fun CodingMessage.copyText(): String = if (contentTruncated) "$content\n$TruncatedMessageCopyNoticeText" else content
+
+fun CodingMessage.isCollapsible(): Boolean =
+    content.length > role.folding.characters || content.count { it == '\n' } >= role.folding.lineBreaks
+
+/** Lines of a folded message that stay visible. */
+fun CodingMessage.collapsedMaxLines(): Int = role.folding.visibleLines
 
 fun messageExpansionLabel(expanded: Boolean): String {
     return if (expanded) "收起" else "展开全文"
@@ -398,13 +428,52 @@ fun CodingMessageRole.displayName(): String {
 }
 
 fun threadOperationFailureText(operationName: String, errorCode: String): String {
-    val reason = when (errorCode) {
-        "unsupported_command" -> "Windows 端不支持此操作，请先更新 Windows 版 MyCodex。"
-        "operation_not_available" -> "Windows 端当前无法执行此操作。"
-        "session_busy" -> "会话正在处理其他请求，请稍后重试。"
-        else -> errorCode
-    }
-    return "${operationName}失败：$reason"
+    return "${operationName}失败：${remoteErrorText(errorCode)}"
+}
+
+internal fun remoteWriteErrorText(code: String): String = remoteErrorText(code)
+
+/**
+ * Chinese text for a host or connection error code, for "<操作>失败：<原因>" and load failures.
+ * Codes this version does not know are shown as sent so they can still be reported.
+ */
+fun remoteErrorText(code: String?): String = when (val value = code?.trim().orEmpty()) {
+    "", "unknown", "error" -> "未知错误。"
+    "operation_outcome_unknown" -> "电脑可能已经执行。请先刷新会话或待审批列表，确认结果。"
+    "operation_conflict" -> "电脑记录的操作内容不同。请刷新会话并核对当前状态。"
+    "operation_expired" -> "这项操作的确认记录已过期。请先到电脑或会话中核对结果。"
+    "operation_id_required" -> "请更新手机端 MyCodex，再尝试操作。"
+    "send_result_unknown" -> UncertainSendStatusText
+    "unavailable", "no_device", "connection_unavailable" -> "目标尚未连接，请连接后重试。"
+    "connection_failed", "connection_closed", "connection_timeout", "connection_setup_failed",
+    "network_error", "send_failed", "secure_send_failed",
+    -> "与电脑的连接中断，请检查网络后重试。"
+    "request_timeout" -> "电脑没有及时响应，请稍后重试。"
+    "unsupported_command" -> "Windows 端不支持此操作，请先更新 Windows 版 MyCodex。"
+    "operation_not_available" -> "Windows 端当前无法执行此操作。"
+    "mobile_upgrade_required" -> "请更新手机端 MyCodex 后重试。"
+    "invalid_command", "invalid_input" -> "请求内容无效，请检查后重试。"
+    "session_busy" -> "会话正在处理其他请求，请稍后重试。"
+    "write_lock_denied" -> "另一台设备正在操作这台电脑，请稍后重试。"
+    "workspace_not_found" -> "找不到这个项目，可能已在电脑上移除。请刷新列表。"
+    "session_not_found" -> "找不到这个会话，可能已在电脑上删除。请刷新列表。"
+    "turn_not_found" -> "找不到这一轮对话，请刷新会话后重试。"
+    "request_not_found" -> "这项请求已处理或已失效。"
+    "message_not_found" -> "找不到这条消息，可能已在电脑上删除。请刷新会话。"
+    "message_content_changed" -> "消息内容已更新，请重新加载。"
+    "history_changed", "invalid_cursor" -> "会话记录已变化，请刷新会话。"
+    "response_too_large" -> "内容太多，手机无法一次加载。"
+    "operation_failed" -> "电脑执行失败，请稍后重试。"
+    "send_not_accepted" -> "电脑没有接受这条消息。"
+    "stop_not_accepted" -> "电脑没有停止生成。"
+    "duplicate_request" -> "同一请求仍在处理，请稍后重试。"
+    "approval_not_completed", "tool_input_not_completed", "plan_execution_not_completed",
+    "operation_not_completed", "settings_not_updated", "session_not_created",
+    -> "电脑没有完成此操作，请刷新后核对。"
+    "messages_not_loaded", "content_not_loaded", "workspaces_not_loaded", "sessions_not_loaded",
+    "settings_not_loaded", "attachments_not_loaded", "account_not_loaded",
+    -> "无法识别电脑返回的内容，请更新 MyCodex 后重试。"
+    else -> value
 }
 
 fun turnTrimSummaryText(turnIndex: Int, trimTurnsAfterTurn: Int, targetName: String): String {
@@ -417,7 +486,7 @@ fun turnTrimSummaryText(turnIndex: Int, trimTurnsAfterTurn: Int, targetName: Str
 
 fun copyAllMessagesText(messages: List<CodingMessage>): String {
     return messages.joinToString(separator = "\n\n") { message ->
-        "${message.role.displayName()}: ${message.content}"
+        "${message.role.displayName()}: ${message.copyText()}"
     }
 }
 
@@ -437,16 +506,52 @@ fun CodingSession.displayText(nowEpochMillis: Long = System.currentTimeMillis())
     }
 }
 
-fun CodingSession.metadataText(nowEpochMillis: Long = System.currentTimeMillis()): String {
-    return buildList {
-        createdAgoText(updatedAt ?: createdAt, nowEpochMillis)
-            .takeIf(String::isNotBlank)
-            ?.let(::add)
-        add(branchKind.displayName())
-        if (subAgentCount > 0) {
-            add("$subAgentCount 个子代理")
+/** The second line of a session row. The main line is the normal case, so only other branches are named. */
+fun CodingSession.metadataText(nowEpochMillis: Long = System.currentTimeMillis()): String = listOfNotNull(
+    updatedAgoText(updatedAt ?: createdAt, nowEpochMillis),
+    branchKind.takeIf { it != CodingSessionBranchKind.Mainline }?.displayName(),
+    subAgentCount.takeIf { it > 0 }?.let { "$it 个子代理" },
+).joinToString("，")
+
+/** What a session row reads out: a waiting request comes right after the title. */
+fun CodingSession.rowAccessibilityText(metadata: String, pending: Boolean): String =
+    listOfNotNull(title, PendingSessionText.takeIf { pending }, metadata.ifBlank { null }).joinToString("，")
+
+/** Marks a session with a request that waits for an answer from the phone. */
+const val PendingSessionText = "待处理"
+
+enum class SessionDateGroup(val title: String) {
+    Today("今天"),
+    Yesterday("昨天"),
+    LastWeek("最近 7 天"),
+    Earlier("更早"),
+}
+
+/** Sessions by the local calendar day of their last change, newest group first; each group keeps the computer's order. */
+fun groupSessionsByDate(
+    sessions: List<CodingSession>,
+    nowEpochMillis: Long,
+    zone: ZoneId = ZoneId.systemDefault(),
+): List<Pair<SessionDateGroup, List<CodingSession>>> {
+    val today = Instant.ofEpochMilli(nowEpochMillis).atZone(zone).toLocalDate()
+    val groups = sessions.groupBy { session ->
+        val day = parseInstant(session.updatedAt ?: session.createdAt)?.atZone(zone)?.toLocalDate()
+        when (day?.let { ChronoUnit.DAYS.between(it, today) }) {
+            null -> SessionDateGroup.Earlier
+            // A computer clock slightly ahead of the phone must not hide the newest session in another group.
+            in Long.MIN_VALUE..0L -> SessionDateGroup.Today
+            1L -> SessionDateGroup.Yesterday
+            in 2L..6L -> SessionDateGroup.LastWeek
+            else -> SessionDateGroup.Earlier
         }
-    }.joinToString("，")
+    }
+    return SessionDateGroup.entries.mapNotNull { group -> groups[group]?.let { group to it } }
+}
+
+/** Sessions whose title contains [query]. The list is already on the phone, so searching asks the computer nothing. */
+fun List<CodingSession>.matchingTitle(query: String): List<CodingSession> {
+    val text = query.trim()
+    return if (text.isEmpty()) this else filter { it.title.contains(text, ignoreCase = true) }
 }
 
 fun CodingSession.subAgentDisplayText(): String {
@@ -518,28 +623,29 @@ fun String?.toCodingSessionBranchKind(): CodingSessionBranchKind {
 }
 
 private fun createdAgoText(createdAt: String?, nowEpochMillis: Long): String {
-    if (createdAt.isNullOrBlank()) {
-        return ""
-    }
+    val elapsedHours = (nowEpochMillis - (parseInstant(createdAt)?.toEpochMilli() ?: return "")) / HourMillis
+    return if (elapsedHours < 1L) "" else hoursAgoText(elapsedHours)
+}
 
-    val createdEpochMillis = try {
-        Instant.parse(createdAt).toEpochMilli()
-    } catch (_: RuntimeException) {
-        return ""
-    }
-    val elapsedMillis = nowEpochMillis - createdEpochMillis
-    val elapsedHours = elapsedMillis / (60L * 60L * 1000L)
-    if (elapsedHours < 1L) {
-        return ""
-    }
-
-    val elapsedDays = elapsedHours / 24L
-    return if (elapsedDays >= 1L) {
-        "${elapsedDays}天前"
-    } else {
-        "${elapsedHours}小时前"
+private fun updatedAgoText(time: String?, nowEpochMillis: Long): String? {
+    val elapsedMillis = nowEpochMillis - (parseInstant(time)?.toEpochMilli() ?: return null)
+    return when {
+        elapsedMillis < MinuteMillis -> "刚刚"
+        elapsedMillis < HourMillis -> "${elapsedMillis / MinuteMillis}分钟前"
+        else -> hoursAgoText(elapsedMillis / HourMillis)
     }
 }
+
+private fun hoursAgoText(hours: Long): String = if (hours >= 24L) "${hours / 24L}天前" else "${hours}小时前"
+
+private fun parseInstant(time: String?): Instant? = try {
+    time?.takeIf(String::isNotBlank)?.let(Instant::parse)
+} catch (_: DateTimeParseException) {
+    null
+}
+
+private const val MinuteMillis = 60_000L
+private const val HourMillis = 60L * MinuteMillis
 
 fun CodingListResult<CodingMessage>.initialMessageListScrollIndex(): Int? {
     if (state != CodingLoadState.Loaded || items.isEmpty()) {
@@ -549,18 +655,19 @@ fun CodingListResult<CodingMessage>.initialMessageListScrollIndex(): Int? {
     return items.size
 }
 
-fun isNearMessageListBottom(lastVisibleMessageIndex: Int, messageCount: Int): Boolean {
-    if (messageCount <= 0) {
-        return true
-    }
-
-    return lastVisibleMessageIndex >= messageCount - 1
-}
-
-fun shouldShowMessageListBottomButton(lastVisibleItemIndex: Int?, totalItems: Int): Boolean {
+/**
+ * Offers the way to the bottom while the last item is out of sight, or while an item taller than the screen still has
+ * more than half a screen to go; [hiddenHeight] is the part of the last visible item below the [viewportHeight].
+ */
+fun shouldShowMessageListBottomButton(
+    lastVisibleItemIndex: Int?,
+    totalItems: Int,
+    hiddenHeight: Int = 0,
+    viewportHeight: Int = 0,
+): Boolean {
     if (totalItems <= 0 || lastVisibleItemIndex == null) {
         return false
     }
 
-    return lastVisibleItemIndex < totalItems - 1
+    return lastVisibleItemIndex < totalItems - 1 || hiddenHeight > viewportHeight / 2
 }

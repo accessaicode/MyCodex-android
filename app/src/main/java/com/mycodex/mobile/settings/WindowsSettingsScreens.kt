@@ -10,18 +10,19 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.selection.toggleable
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.activity.compose.LocalActivity
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -31,19 +32,21 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
+import com.mycodex.mobile.TitledAlertDialog
 import com.mycodex.mobile.NativeAccessibleActionRow
 import com.mycodex.mobile.NativeAccessibleButton
 import com.mycodex.mobile.AppSettingsGroup
 import com.mycodex.mobile.AppSettingsGroupDivider
 import com.mycodex.mobile.AppSettingsHeading
+import com.mycodex.mobile.AppSwitchRow
+import com.mycodex.mobile.checkboxRow
+import com.mycodex.mobile.destructiveTextButtonColors
 
 object WindowsSettingsFocusTarget {
     const val Defaults = "windows_settings_defaults"
@@ -105,7 +108,7 @@ fun WindowsSettingsRootPage(
                 AppSettingsGroup {
                     SettingsNavigationRow(
                         title = "默认模型与权限",
-                        body = "当前：${state.snapshot.defaults.modelId}，${state.snapshot.defaults.approvalMode.displayName()}",
+                        body = "${state.snapshot.defaults.modelId}，${state.snapshot.defaults.approvalMode.displayName()}",
                         testTag = WindowsSettingsFocusTarget.Defaults,
                         enabled = enabled,
                         restoreFocus = restoreFocusTarget == WindowsSettingsFocusTarget.Defaults,
@@ -115,7 +118,7 @@ fun WindowsSettingsRootPage(
                     AppSettingsGroupDivider()
                     SettingsNavigationRow(
                         title = "自定义权限",
-                        body = "已启用 ${state.snapshot.customApproval.enabledPermissions.size} 类权限，${state.snapshot.customApproval.commandPrefixes.size} 条命令前缀",
+                        body = "${state.snapshot.customApproval.enabledPermissions.size} 类权限，${state.snapshot.customApproval.commandPrefixes.size} 条命令前缀",
                         testTag = WindowsSettingsFocusTarget.CustomApproval,
                         enabled = enabled,
                         restoreFocus = restoreFocusTarget == WindowsSettingsFocusTarget.CustomApproval,
@@ -125,7 +128,7 @@ fun WindowsSettingsRootPage(
                     AppSettingsGroupDivider()
                     SettingsNavigationRow(
                         title = "Codex 高级设置",
-                        body = if (state.snapshot.official != null) "搜索、工具和项目文档限制"
+                        body = if (state.snapshot.official != null) ""
                             else "此电脑版本暂不支持远程高级设置，请更新电脑端。",
                         testTag = WindowsSettingsFocusTarget.Official,
                         enabled = enabled && state.snapshot.official != null,
@@ -145,9 +148,11 @@ fun WindowsDefaultsSettingsPage(
     controller: WindowsSettingsController,
     onSaved: () -> Unit,
     contentPadding: PaddingValues,
+    toolbarOwnsSave: Boolean = false,
 ) {
     val snapshot = state.snapshot
     val draft = state.draft
+    DiscardDraftOnLeave(controller, WindowsSettingsSection.Defaults)
     var dialog by remember { mutableStateOf<DefaultsDialog?>(null) }
     var confirmFullAccess by remember { mutableStateOf(false) }
     var focusReturnTag by remember { mutableStateOf<String?>(null) }
@@ -196,7 +201,7 @@ fun WindowsDefaultsSettingsPage(
                     )
                 }
             }
-            item {
+            if (!toolbarOwnsSave) item {
                 SaveButton(
                     enabled = enabled,
                     testTag = "windows_defaults_save",
@@ -282,9 +287,11 @@ fun WindowsCustomApprovalSettingsPage(
     controller: WindowsSettingsController,
     onSaved: () -> Unit,
     contentPadding: PaddingValues,
+    toolbarOwnsSave: Boolean = false,
 ) {
     val snapshot = state.snapshot
     val draft = state.draft
+    DiscardDraftOnLeave(controller, WindowsSettingsSection.CustomApproval)
     var deleteIndex by remember { mutableStateOf<Int?>(null) }
     var focusReturnTag by remember { mutableStateOf<String?>(null) }
     val enabled = !state.loading && !state.saving
@@ -324,7 +331,7 @@ fun WindowsCustomApprovalSettingsPage(
                         AppSettingsGroupDivider()
                         SettingsNavigationRow(
                             title = prefix,
-                            body = "点击编辑",
+                            body = "",
                             testTag = "windows_prefix_edit_$index",
                             enabled = enabled,
                             restoreFocus = focusReturnTag == "windows_prefix_edit_$index",
@@ -334,7 +341,7 @@ fun WindowsCustomApprovalSettingsPage(
                         AppSettingsGroupDivider()
                         SettingsNavigationRow(
                             title = "删除 $prefix",
-                            body = "删除前需要确认",
+                            body = "",
                             testTag = "windows_prefix_delete_$index",
                             enabled = enabled,
                             restoreFocus = focusReturnTag == "windows_prefix_delete_$index",
@@ -344,7 +351,7 @@ fun WindowsCustomApprovalSettingsPage(
                     }
                 }
             }
-            item {
+            if (!toolbarOwnsSave) item {
                 SaveButton(
                     enabled = enabled,
                     testTag = "windows_custom_approval_save",
@@ -380,6 +387,7 @@ fun WindowsCustomApprovalSettingsPage(
         ConfirmDialog(
             title = "删除命令前缀",
             body = "确定删除“$prefix”吗？",
+            destructive = true,
             onCancel = {
                 deleteIndex = null
                 focusReturnTag = "windows_prefix_delete_$index"
@@ -405,8 +413,10 @@ fun WindowsOfficialSettingsPage(
     controller: WindowsSettingsController,
     onSaved: () -> Unit,
     contentPadding: PaddingValues,
+    toolbarOwnsSave: Boolean = false,
 ) {
     val official = state.draft?.official
+    DiscardDraftOnLeave(controller, WindowsSettingsSection.Official)
     var dialog by remember { mutableStateOf<OfficialDialog?>(null) }
     var confirmFastMode by remember { mutableStateOf(false) }
     var focusReturnTag by remember { mutableStateOf<String?>(null) }
@@ -420,7 +430,6 @@ fun WindowsOfficialSettingsPage(
                     OfficialRow(
                         title = "推理摘要",
                         value = displayOfficialReasoningSummary(official.modelReasoningSummary),
-                        description = "控制支持模型是否返回推理摘要。",
                         id = "reasoning_summary",
                         enabled = enabled,
                         focusReturnTag = focusReturnTag,
@@ -430,7 +439,6 @@ fun WindowsOfficialSettingsPage(
                     OfficialRow(
                         title = "回答详细程度",
                         value = displayOfficialLevel(official.modelVerbosity),
-                        description = "控制回答的详细程度；更高可能使用更多输出额度。",
                         id = "verbosity",
                         enabled = enabled,
                         focusReturnTag = focusReturnTag,
@@ -455,7 +463,6 @@ fun WindowsOfficialSettingsPage(
                     OfficialRow(
                         title = "网页搜索",
                         value = displayOfficialWebSearch(official.webSearchMode),
-                        description = "控制 Codex 使用缓存、索引或实时网页搜索。",
                         id = "web_search",
                         enabled = enabled,
                         focusReturnTag = focusReturnTag,
@@ -465,7 +472,6 @@ fun WindowsOfficialSettingsPage(
                     OfficialRow(
                         title = "搜索上下文",
                         value = displayOfficialLevel(official.webSearchContextSize),
-                        description = "更高可提高搜索召回，但会占用更多上下文。",
                         id = "search_context",
                         enabled = enabled,
                         focusReturnTag = focusReturnTag,
@@ -475,7 +481,6 @@ fun WindowsOfficialSettingsPage(
                     OfficialRow(
                         title = "查看图片",
                         value = displayOfficialBoolean(official.viewImageToolEnabled),
-                        description = "控制本地图片查看工具；跟随默认会保留 Codex 内置行为。",
                         id = "view_image",
                         enabled = enabled,
                         focusReturnTag = focusReturnTag,
@@ -489,7 +494,6 @@ fun WindowsOfficialSettingsPage(
                     OfficialRow(
                         title = "工具输出限制",
                         value = displayToolOutputLimit(official.toolOutputTokenLimit),
-                        description = "限制保留在上下文中的工具输出；过低可能截断日志或差异。",
                         id = "tool_output",
                         enabled = enabled,
                         focusReturnTag = focusReturnTag,
@@ -499,7 +503,6 @@ fun WindowsOfficialSettingsPage(
                     OfficialRow(
                         title = "项目文档限制",
                         value = displayProjectDocLimit(official.projectDocMaxBytes),
-                        description = "限制加载的项目说明；过低可能遗漏重要指令。",
                         id = "project_docs",
                         enabled = enabled,
                         focusReturnTag = focusReturnTag,
@@ -507,7 +510,7 @@ fun WindowsOfficialSettingsPage(
                     ) { dialog = OfficialDialog.ProjectDocs }
                 }
             }
-            item {
+            if (!toolbarOwnsSave) item {
                 SaveButton(
                     enabled = enabled,
                     testTag = "windows_official_save",
@@ -521,6 +524,7 @@ fun WindowsOfficialSettingsPage(
         when (dialog) {
             OfficialDialog.ReasoningSummary -> OptionalStringDialog(
                 title = "推理摘要",
+                description = "控制支持模型是否返回推理摘要。",
                 values = WindowsOfficialChoices.reasoningSummaries,
                 selected = official.modelReasoningSummary,
                 displayValue = ::displayOfficialReasoningSummary,
@@ -536,6 +540,7 @@ fun WindowsOfficialSettingsPage(
             )
             OfficialDialog.Verbosity -> OptionalStringDialog(
                 title = "回答详细程度",
+                description = "控制回答的详细程度；更高可能使用更多输出额度。",
                 values = WindowsOfficialChoices.verbosities,
                 selected = official.modelVerbosity,
                 displayValue = ::displayOfficialLevel,
@@ -551,6 +556,7 @@ fun WindowsOfficialSettingsPage(
             )
             OfficialDialog.WebSearch -> OptionalStringDialog(
                 title = "网页搜索",
+                description = "控制 Codex 使用缓存、索引或实时网页搜索。",
                 values = WindowsOfficialChoices.webSearchModes,
                 selected = official.webSearchMode,
                 displayValue = ::displayOfficialWebSearch,
@@ -566,6 +572,7 @@ fun WindowsOfficialSettingsPage(
             )
             OfficialDialog.SearchContext -> OptionalStringDialog(
                 title = "搜索上下文",
+                description = "更高可提高搜索召回，但会占用更多上下文。",
                 values = WindowsOfficialChoices.searchContextSizes,
                 selected = official.webSearchContextSize,
                 displayValue = ::displayOfficialLevel,
@@ -581,6 +588,7 @@ fun WindowsOfficialSettingsPage(
             )
             OfficialDialog.ViewImage -> SettingsChoiceDialog(
                 title = "查看图片",
+                description = "控制本地图片查看工具；跟随默认会保留 Codex 内置行为。",
                 choices = WindowsOfficialChoices.viewImageValues.map { Choice(displayOfficialBoolean(it), it) },
                 selected = official.viewImageToolEnabled,
                 onDismiss = {
@@ -595,6 +603,7 @@ fun WindowsOfficialSettingsPage(
             )
             OfficialDialog.ToolOutput -> LongChoiceDialog(
                 title = "工具输出限制",
+                description = "限制保留在上下文中的工具输出；过低可能截断日志或差异。",
                 values = WindowsOfficialChoices.toolOutputLimits,
                 selected = official.toolOutputTokenLimit,
                 displayValue = ::displayToolOutputLimit,
@@ -610,6 +619,7 @@ fun WindowsOfficialSettingsPage(
             )
             OfficialDialog.ProjectDocs -> LongChoiceDialog(
                 title = "项目文档限制",
+                description = "限制加载的项目说明；过低可能遗漏重要指令。",
                 values = WindowsOfficialChoices.projectDocLimits,
                 selected = official.projectDocMaxBytes,
                 displayValue = ::displayProjectDocLimit,
@@ -641,6 +651,21 @@ fun WindowsOfficialSettingsPage(
                 focusReturnTag = "windows_official_service_tier"
             },
         )
+    }
+}
+
+/**
+ * Leaving a sub-page without saving (Back, or the toolbar's up action) discards its unsaved edits, so they do not
+ * come back on the next visit or get saved later by surprise. Recreating the activity, for example on rotation, keeps
+ * them.
+ */
+@Composable
+private fun DiscardDraftOnLeave(controller: WindowsSettingsController, section: WindowsSettingsSection) {
+    val activity = LocalActivity.current
+    DisposableEffect(controller, section) {
+        onDispose {
+            if (activity?.isChangingConfigurations != true) controller.discardDraft(section)
+        }
     }
 }
 
@@ -692,7 +717,7 @@ private fun SettingsNavigationRow(
             onClick = onClick,
             enabled = enabled,
             modifier = Modifier.fillMaxWidth(),
-            contentDescription = "$title，$body",
+            contentDescription = if (body.isBlank()) title else "$title，$body",
         )
     }
 }
@@ -701,32 +726,24 @@ private fun SettingsNavigationRow(
 private fun SettingsValueRow(
     title: String,
     value: String,
-    description: String? = null,
     testTag: String,
     enabled: Boolean,
     restoreFocus: Boolean,
     onFocusRestored: () -> Unit,
     onClick: () -> Unit,
 ) {
-    val body = buildString {
-        append("当前：")
-        append(value)
-        if (!description.isNullOrBlank()) {
-            append('\n')
-            append(description)
-        }
-    }
+    // Name and value only; a setting's explanation is shown in its choice dialog.
     Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
         NativeAccessibleActionRow(
             title = title,
-            body = body,
+            body = value,
             testTag = testTag,
             restoreFocus = restoreFocus,
             onFocusRestored = onFocusRestored,
             onClick = onClick,
             enabled = enabled,
             modifier = Modifier.fillMaxWidth(),
-            contentDescription = "$title，${body.replace('\n', '，')}",
+            contentDescription = "$title，$value",
         )
     }
 }
@@ -735,7 +752,6 @@ private fun SettingsValueRow(
 private fun OfficialRow(
     title: String,
     value: String,
-    description: String,
     id: String,
     enabled: Boolean,
     focusReturnTag: String?,
@@ -746,7 +762,6 @@ private fun OfficialRow(
     SettingsValueRow(
         title = title,
         value = value,
-        description = description,
         testTag = tag,
         enabled = enabled,
         restoreFocus = focusReturnTag == tag,
@@ -764,39 +779,21 @@ private fun FastModeSwitchRow(
     onCheckedChange: (Boolean) -> Unit,
 ) {
     val focusRequester = remember { FocusRequester() }
-    val state = if (checked) "已启用" else "已关闭，跟随默认"
     LaunchedEffect(restoreFocus) {
         if (restoreFocus) {
             focusRequester.requestFocus()
             onFocusRestored()
         }
     }
-    ListItem(
-        headlineContent = { Text("快速模式") },
-        supportingContent = {
-            Text("$state\n启用后响应更快，但可能消耗双倍额度。")
-        },
-        trailingContent = {
-            Switch(
-                checked = checked,
-                onCheckedChange = null,
-                enabled = enabled,
-                modifier = Modifier.clearAndSetSemantics {},
-            )
-        },
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("windows_official_service_tier")
-            .focusRequester(focusRequester)
-            .toggleable(
-                value = checked,
-                enabled = enabled,
-                role = Role.Switch,
-                onValueChange = onCheckedChange,
-            )
-            .semantics(mergeDescendants = true) {
-                stateDescription = state
-            },
+    AppSwitchRow(
+        title = "快速模式",
+        checked = checked,
+        testTag = "windows_official_service_tier",
+        modifier = Modifier.focusRequester(focusRequester),
+        // The switch shows and TalkBack reads the state; the line only explains the setting.
+        detail = "启用后响应更快，但可能消耗双倍额度；关闭时跟随默认。",
+        enabled = enabled,
+        onCheckedChange = onCheckedChange,
     )
 }
 
@@ -817,14 +814,10 @@ private fun PermissionCheckboxRow(
                 modifier = Modifier.clearAndSetSemantics {},
             )
         },
+        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
         modifier = Modifier
             .fillMaxWidth()
-            .toggleable(
-                value = checked,
-                enabled = enabled,
-                role = Role.Checkbox,
-                onValueChange = onCheckedChange,
-            ),
+            .checkboxRow(checked, enabled, onCheckedChange),
     )
 }
 
@@ -904,29 +897,36 @@ private fun <T> SettingsChoiceDialog(
     title: String,
     choices: List<Choice<T>>,
     selected: T?,
+    description: String? = null,
     onDismiss: () -> Unit,
     onSelect: (T) -> Unit,
 ) {
-    AlertDialog(
+    TitledAlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(title) },
+        title = title,
         text = {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 480.dp),
-            ) {
-                itemsIndexed(choices) { index, choice ->
-                    NativeAccessibleActionRow(
-                        title = choice.label,
-                        body = if (choice.value == selected) "已选中" else "未选中",
-                        testTag = "windows_choice_$index",
-                        restoreFocus = false,
-                        onFocusRestored = {},
-                        onClick = { onSelect(choice.value) },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+            Column {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .heightIn(max = 480.dp),
+                ) {
+                    itemsIndexed(choices) { index, choice ->
+                        NativeAccessibleActionRow(
+                            title = choice.label,
+                            body = "",
+                            testTag = "windows_choice_$index",
+                            restoreFocus = false,
+                            onFocusRestored = {},
+                            onClick = { onSelect(choice.value) },
+                            modifier = Modifier.fillMaxWidth(),
+                            selected = choice.value == selected,
+                        )
+                    }
                 }
+                // The setting's explanation, below its options; the settings row shows only the value.
+                if (description != null) Text(description, Modifier.padding(top = 12.dp))
             }
         },
         confirmButton = {},
@@ -942,6 +942,7 @@ private fun OptionalStringDialog(
     values: List<String?>,
     selected: String?,
     displayValue: (String?) -> String,
+    description: String? = null,
     onDismiss: () -> Unit,
     onSelect: (String?) -> Unit,
 ) {
@@ -949,6 +950,7 @@ private fun OptionalStringDialog(
         title = title,
         choices = values.map { Choice(displayValue(it), it) },
         selected = selected,
+        description = description,
         onDismiss = onDismiss,
         onSelect = onSelect,
     )
@@ -960,6 +962,7 @@ private fun LongChoiceDialog(
     values: List<Long?>,
     selected: Long?,
     displayValue: (Long?) -> String,
+    description: String? = null,
     onDismiss: () -> Unit,
     onSelect: (Long?) -> Unit,
 ) {
@@ -967,6 +970,7 @@ private fun LongChoiceDialog(
         title = title,
         choices = values.map { Choice(displayValue(it), it) },
         selected = selected,
+        description = description,
         onDismiss = onDismiss,
         onSelect = onSelect,
     )
@@ -980,9 +984,9 @@ private fun PrefixEditDialog(
     onCancel: () -> Unit,
     onConfirm: (String) -> Unit,
 ) {
-    AlertDialog(
+    TitledAlertDialog(
         onDismissRequest = onCancel,
-        title = { Text(if (initialValue.isBlank()) "添加命令前缀" else "编辑命令前缀") },
+        title = if (initialValue.isBlank()) "添加命令前缀" else "编辑命令前缀",
         text = {
             OutlinedTextField(
                 value = value,
@@ -1010,13 +1014,17 @@ private fun ConfirmDialog(
     body: String,
     onCancel: () -> Unit,
     onConfirm: () -> Unit,
+    destructive: Boolean = false,
 ) {
-    AlertDialog(
+    TitledAlertDialog(
         onDismissRequest = onCancel,
-        title = { Text(title) },
+        title = title,
         text = { Text(body) },
         confirmButton = {
-            TextButton(onClick = onConfirm) { Text("确认") }
+            TextButton(
+                onClick = onConfirm,
+                colors = if (destructive) destructiveTextButtonColors() else ButtonDefaults.textButtonColors(),
+            ) { Text("确认") }
         },
         dismissButton = {
             TextButton(onClick = onCancel) { Text("取消") }

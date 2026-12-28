@@ -1,6 +1,8 @@
 package com.mycodex.mobile.coding
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -11,12 +13,17 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AssistChip
-import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -31,12 +38,16 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.unit.dp
 import com.mycodex.mobile.NativeAccessibleTextInput
+import com.mycodex.mobile.NativeAccessibleButton
+import com.mycodex.mobile.R
 
 @Composable
 fun CodingComposer(
@@ -48,6 +59,7 @@ fun CodingComposer(
     onRemoveAttachment: (CodingInputAttachment) -> Unit,
     modifier: Modifier = Modifier,
     attachments: List<CodingInputAttachment> = emptyList(),
+    enterSends: Boolean = true,
 ) {
     val density = LocalDensity.current
     val fontScale = LocalConfiguration.current.fontScale
@@ -73,26 +85,23 @@ fun CodingComposer(
         modifier = modifier
             .fillMaxWidth()
             .imePadding(),
-        tonalElevation = 3.dp,
-        color = MaterialTheme.colorScheme.surfaceContainer,
+        color = MaterialTheme.colorScheme.surface,
     ) {
         BoxWithConstraints {
-            val stacked = shouldStackCodingComposer(
-                maxWidthDp = maxWidth.value,
-                fontScale = fontScale,
-                showStopAction = state.generating || state.stopping,
-            )
+            val stacked = shouldStackCodingComposer(maxWidthDp = maxWidth.value, fontScale = fontScale)
             val inputContent: @Composable (Modifier) -> Unit = { inputModifier ->
                 NativeAccessibleTextInput(
                     text = state.text,
                     onTextChange = onTextChange,
-                    modifier = inputModifier.heightIn(min = 56.dp),
+                    modifier = inputModifier.heightIn(min = 48.dp),
                     testTag = "coding_composer_input",
                     enabled = editorEnabled,
                     label = "消息",
                     hint = "输入消息",
                     minLines = 1,
                     maxLines = 5,
+                    enterSends = enterSends,
+                    underline = false,
                     restoreFocus = restoreInputAccessibilityFocus,
                     onFocusRestored = { restoreInputAccessibilityFocus = false },
                     onImeSend = {
@@ -108,29 +117,47 @@ fun CodingComposer(
                     },
                 )
             }
-            val actionContent: @Composable () -> Unit = {
-                FilledTonalButton(
+            val insertAction: @Composable () -> Unit = {
+                IconButton(
                     onClick = onAttachmentClick,
-                    enabled = editorEnabled,
+                    enabled = editorEnabled && state.connected,
                     modifier = Modifier
-                        .heightIn(min = 56.dp)
+                        .size(48.dp)
+                        .semantics { contentDescription = "插入插件或技能" }
                         .testTag("coding_composer_attachment"),
                 ) {
-                    Text("附件")
+                    Icon(painterResource(R.drawable.ic_add), contentDescription = null)
                 }
-                Button(
-                    onClick = {
-                        if (state.canSend) {
-                            onSend(state.submittedText, attachments)
-                        }
-                    },
-                    enabled = state.canSend,
-                    modifier = Modifier
-                        .heightIn(min = 56.dp)
-                        .testTag("coding_composer_send"),
-                ) {
-                    Text(if (state.sending) "发送中" else "发送")
+            }
+            val sendAction: @Composable () -> Unit = {
+                Box(contentAlignment = Alignment.Center) {
+                    // A native button, so TalkBack finds it by its text like the other composer controls.
+                    NativeAccessibleButton(
+                        text = if (state.sending) "发送中" else "发送",
+                        testTag = "coding_composer_send",
+                        restoreFocus = false,
+                        onFocusRestored = {},
+                        onClick = {
+                            if (state.canSend) {
+                                onSend(state.submittedText, attachments)
+                            }
+                        },
+                        enabled = state.canSend,
+                        iconRes = R.drawable.ic_send,
+                        modifier = Modifier.size(48.dp),
+                    )
+                    // The button's name says "发送中"; this shows it.
+                    if (state.sending) CircularProgressIndicator(
+                        modifier = Modifier.size(44.dp).clearAndSetSemantics {},
+                        strokeWidth = 2.dp,
+                    )
                 }
+            }
+
+            Column(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
                 if (state.generating || state.stopping) {
                     FilledTonalButton(
                         onClick = {
@@ -139,23 +166,26 @@ fun CodingComposer(
                             }
                         },
                         enabled = state.canStop,
+                        shape = ComposerShape,
+                        colors = ButtonDefaults.filledTonalButtonColors(
+                            containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                            contentColor = MaterialTheme.colorScheme.onSurface,
+                        ),
                         modifier = Modifier
-                            .heightIn(min = 56.dp)
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
                             .testTag("coding_composer_stop"),
                     ) {
-                        Text(if (state.stopping) "停止中" else "停止")
+                        Icon(painterResource(R.drawable.ic_stop), contentDescription = null)
+                        Spacer(Modifier.width(8.dp))
+                        Text(if (state.stopping) "停止中" else "正在运行 · 停止")
                     }
                 }
-            }
-
-            Column {
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 if (attachments.isNotEmpty()) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                            .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -168,33 +198,37 @@ fun CodingComposer(
                         }
                     }
                 }
-                if (stacked) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        inputContent(Modifier.fillMaxWidth())
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    shape = ComposerShape,
+                    // The edge marks the input field and, in place of an underline, its focus.
+                    border = if (inputFocused) BorderStroke(2.dp, MaterialTheme.colorScheme.primary)
+                        else BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                ) {
+                    if (stacked) {
+                        Column(Modifier.padding(4.dp)) {
+                            // The buttons get their room first: on a low screen a long draft scrolls inside the input.
+                            inputContent(Modifier.fillMaxWidth().weight(1f, fill = false))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                insertAction()
+                                sendAction()
+                            }
+                        }
+                    } else {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
                             verticalAlignment = Alignment.Bottom,
                         ) {
-                            Spacer(Modifier.weight(1f))
-                            actionContent()
+                            insertAction()
+                            inputContent(Modifier.weight(1f))
+                            sendAction()
                         }
-                    }
-                } else {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.Bottom,
-                    ) {
-                        inputContent(Modifier.weight(1f))
-                        actionContent()
                     }
                 }
             }
@@ -202,13 +236,11 @@ fun CodingComposer(
     }
 }
 
-internal fun shouldStackCodingComposer(
-    maxWidthDp: Float,
-    fontScale: Float,
-    showStopAction: Boolean = false,
-): Boolean {
-    return maxWidthDp < 360f || fontScale >= 1.3f || (showStopAction && maxWidthDp < 480f)
-}
+private val ComposerShape = RoundedCornerShape(24.dp)
+
+/** The input takes a line of its own when the two buttons would leave it too little room. */
+internal fun shouldStackCodingComposer(maxWidthDp: Float, fontScale: Float): Boolean =
+    maxWidthDp < 360f || fontScale >= 1.3f
 
 @Composable
 private fun CodingAttachmentChip(

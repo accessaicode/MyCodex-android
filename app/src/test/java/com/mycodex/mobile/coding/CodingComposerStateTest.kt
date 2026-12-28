@@ -76,7 +76,5 @@ class CodingComposerStateTest {
         assertTrue(shouldStackCodingComposer(maxWidthDp = 359f, fontScale = 1f))
         assertTrue(shouldStackCodingComposer(maxWidthDp = 600f, fontScale = 1.3f))
         assertTrue(shouldStackCodingComposer(maxWidthDp = 600f, fontScale = 2f))
-        assertTrue(shouldStackCodingComposer(maxWidthDp = 400f, fontScale = 1f, showStopAction = true))
-        assertFalse(shouldStackCodingComposer(maxWidthDp = 600f, fontScale = 1f, showStopAction = true))
     }
 }

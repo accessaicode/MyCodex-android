@@ -84,6 +84,7 @@ data class UserCenterSnapshot(
     val resetCredits: List<UserCenterResetCredit>,
     val buckets: List<UserCenterBucket>,
     val tokenUsage: UserCenterTokenUsage?,
+    val providerUsage: ProviderUsageSnapshot? = null,
 )
 
 data class UserCenterLoadResult(
@@ -97,7 +98,12 @@ class UserCenterRepository(
     suspend fun load(): UserCenterLoadResult {
         val commandGateway = gateway ?: return UserCenterLoadResult(errorCode = "no_device")
         val event = commandGateway.sendCommand(
-            RemoteCommandPayload(commandType = "host.account.get"),
+            RemoteCommandPayload(
+                commandType = "host.account.get",
+                payload = JSONObject().put("includeProviderUsage", true),
+                timeoutMillis = 60_000L,
+                keepConnectionOnTimeout = true,
+            ),
         ) ?: return UserCenterLoadResult(errorCode = "account_not_loaded")
         event.errorCode?.let { return UserCenterLoadResult(errorCode = it) }
         if (event.eventType != "host.account.result") {
@@ -117,12 +123,14 @@ fun UserCenterPage(
     deviceId: String?,
     repository: UserCenterRepository,
     contentPadding: PaddingValues,
+    foregroundRefreshToken: Int = 0,
 ) {
     var reloadToken by rememberSaveable(deviceId) { mutableIntStateOf(0) }
-    var loading by remember(deviceId) { mutableStateOf(false) }
+    // Starts loading, so the page never announces "刷新完成" before the first answer arrives.
+    var loading by remember(deviceId) { mutableStateOf(true) }
     var result by remember(deviceId) { mutableStateOf(UserCenterLoadResult()) }
 
-    LaunchedEffect(deviceId, repository, reloadToken) {
+    LaunchedEffect(deviceId, repository, reloadToken, foregroundRefreshToken) {
         loading = true
         result = repository.load()
         loading = false
@@ -141,12 +149,12 @@ fun UserCenterPage(
                 text = when {
                     loading -> "正在刷新..."
                     result.errorCode != null -> describeUserCenterError(result.errorCode)
-                    else -> "刷新完成"
+                    else -> result.snapshot?.statusText() ?: "刷新完成"
                 },
                 modifier = Modifier
                     .semantics { liveRegion = LiveRegionMode.Polite }
                     .testTag("user_center_status"),
-                color = if (result.errorCode == null) {
+                color = if (loading || (result.errorCode == null && result.snapshot?.statusText() == "刷新完成")) {
                     MaterialTheme.colorScheme.onSurfaceVariant
                 } else {
                     MaterialTheme.colorScheme.error
@@ -183,6 +191,7 @@ internal fun UserCenterSnapshot.detailLines(
     now: Instant = Instant.now(),
     zoneId: ZoneId = ZoneId.systemDefault(),
 ): List<String> {
+    if (!available) return providerUsage?.detailLines(zoneId) ?: listOf(statusText())
     val lines = mutableListOf(
         "邮箱：${email?.takeIf(String::isNotBlank) ?: "(未提供)"}",
         "方案：${planType?.takeIf(String::isNotBlank) ?: "(未知)"}",
@@ -208,15 +217,16 @@ internal fun UserCenterSnapshot.detailLines(
         resetCredits
             .filter { it.status.equals("available", ignoreCase = true) && it.expiresAtUtc != null }
             .forEachIndexed { index, credit ->
-                lines += "重置次数${index + 1}：${formatResetTime(credit.expiresAtUtc, now, zoneId)}过期"
+                lines += "重置次数${index + 1}：${formatResetTime(credit.expiresAtUtc, now, zoneId, ResetTimeEvent.Expiry)}"
             }
         tokenUsage?.appendDetailLines(lines)
         lines += resetCreditsAvailableCount?.let { "重置额度（剩余${it}次）" } ?: "重置额度（不可用）"
-    } else {
-        lines += "当前认证为 API 配置。用户中心仅适用于 ChatGPT 账号。"
     }
     return lines
 }
+
+internal fun UserCenterSnapshot.statusText(): String = if (available) "刷新完成"
+    else providerUsage?.statusText() ?: "Windows 端尚未支持三方额度，请先更新 Windows 版 MyCodex。"
 
 private fun UserCenterTokenUsage.appendDetailLines(lines: MutableList<String>) {
     lifetimeTokens?.let { lines += "累计 token：${formatTokenCount(it)}" }
@@ -231,19 +241,17 @@ private fun UserCenterTokenUsage.appendDetailLines(lines: MutableList<String>) {
         .forEach { lines += "${formatUsageDate(it.startDate)}：${formatTokenCount(it.tokens)}" }
 }
 
-private fun formatTokenCount(value: Long): String = when {
-    value >= 100_000_000L -> formatScaledTokenCount(value, 100_000_000L, "亿")
-    value >= 10_000L -> formatScaledTokenCount(value, 10_000L, "万")
-    else -> NumberFormat.getIntegerInstance(Locale.CHINA).format(value)
+private fun formatTokenCount(value: Long): String {
+    if (value < 10_000L) return NumberFormat.getIntegerInstance(Locale.CHINA).format(value)
+    // Rounding to two decimals can reach the next unit (99,999,950 would be 10000万); that reads as 1亿.
+    val tenThousands = scaledTokenCount(value, 10_000L)
+    if (value < 100_000_000L && tenThousands < BigDecimal.valueOf(10_000L)) return "${tenThousands.toPlainString()}万"
+    return "${scaledTokenCount(value, 100_000_000L).toPlainString()}亿"
 }
 
-private fun formatScaledTokenCount(value: Long, divisor: Long, unit: String): String {
-    val scaled = BigDecimal.valueOf(value)
-        .divide(BigDecimal.valueOf(divisor), 2, RoundingMode.HALF_UP)
-        .stripTrailingZeros()
-        .toPlainString()
-    return "$scaled$unit"
-}
+private fun scaledTokenCount(value: Long, divisor: Long): BigDecimal = BigDecimal.valueOf(value)
+    .divide(BigDecimal.valueOf(divisor), 2, RoundingMode.HALF_UP)
+    .stripTrailingZeros()
 
 private fun formatUsageDate(value: String?): String = value?.takeIf(String::isNotBlank)?.let { text ->
     runCatching { LocalDate.parse(text.trim()) }
@@ -282,7 +290,7 @@ private fun UserCenterBucket.displayLabel(): String = name?.trim().takeUnless { 
 private fun UserCenterWindow.windowText(primary: Boolean, now: Instant, zoneId: ZoneId): String {
     val remaining = (100.0 - usedPercent).coerceIn(0.0, 100.0)
     return "${windowLabel(durationMinutes, primary)}剩余${formatPercent(remaining)}%，" +
-        "${formatResetTime(resetsAtUtc, now, zoneId)}重置"
+        formatResetTime(resetsAtUtc, now, zoneId, ResetTimeEvent.Reset)
 }
 
 private fun windowLabel(minutes: Int?, primary: Boolean): String = when {
@@ -300,8 +308,14 @@ private fun formatPercent(value: Double): String = String.format(Locale.ROOT, "%
     .trimEnd('0')
     .trimEnd('.')
 
-private fun formatResetTime(value: String?, now: Instant, zoneId: ZoneId): String {
-    val instant = value?.let { runCatching { Instant.parse(it) }.getOrNull() } ?: return "未知时间"
+private enum class ResetTimeEvent(val upcoming: String, val passed: String) {
+    Reset("重置", "已到重置时间"),
+    Expiry("过期", "已过期"),
+}
+
+/** "8月4日18点30分，4小时30分钟后重置", "…，已到重置时间" when it has passed, or "未知时间重置". */
+private fun formatResetTime(value: String?, now: Instant, zoneId: ZoneId, event: ResetTimeEvent): String {
+    val instant = value?.let { runCatching { Instant.parse(it) }.getOrNull() } ?: return "未知时间${event.upcoming}"
     val local = instant.atZone(zoneId)
     val timeText = if (local.minute == 0) {
         "${local.monthValue}月${local.dayOfMonth}日${local.hour}点"
@@ -309,7 +323,7 @@ private fun formatResetTime(value: String?, now: Instant, zoneId: ZoneId): Strin
         "${local.monthValue}月${local.dayOfMonth}日${local.hour}点${local.minute}分"
     }
     val remainingMillis = instant.toEpochMilli() - now.toEpochMilli()
-    if (remainingMillis <= 0) return "$timeText，已过期"
+    if (remainingMillis <= 0) return "$timeText，${event.passed}"
     var totalMinutes = ceil(remainingMillis / 60_000.0).toInt()
     val days = totalMinutes / (24 * 60)
     totalMinutes %= 24 * 60
@@ -320,7 +334,7 @@ private fun formatResetTime(value: String?, now: Instant, zoneId: ZoneId): Strin
         if (hours > 0) append("${hours}小时")
         if (minutes > 0 || isEmpty()) append("${minutes}分钟")
     }
-    return "$timeText，${countdown}后"
+    return "$timeText，${countdown}后${event.upcoming}"
 }
 
 private fun UserCenterCredits.displayText(): String = when {
@@ -352,6 +366,7 @@ private fun JSONObject.toUserCenterSnapshot(): UserCenterSnapshot {
             )
         },
         tokenUsage = nullableObject("tokenUsage")?.toTokenUsage(),
+        providerUsage = nullableObject("providerUsage")?.toProviderUsage(),
     )
 }
 
@@ -401,7 +416,8 @@ private fun JSONArray.objects(): List<JSONObject> =
     List(length()) { index -> getJSONObject(index) }
 
 private fun describeUserCenterError(code: String?): String = when (code) {
-    "no_device" -> "请先在“设备管理”中选择 Windows 设备。"
+    "no_device" -> "请在“我的电脑”中选择电脑和执行目标。"
+    "account_busy" -> "电脑仍在查询额度，请稍后刷新。"
     "unsupported_command" -> "Windows 端版本过低，请先更新 Windows 版 MyCodex。"
     else -> "无法读取额度，请检查远程连接后重试。"
 }

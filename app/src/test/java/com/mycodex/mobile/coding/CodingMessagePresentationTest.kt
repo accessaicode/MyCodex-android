@@ -24,11 +24,22 @@ class CodingMessagePresentationTest {
     }
 
     @Test
-    fun longMessagesCollapseVisuallyByDefault() {
-        val longContent = (1..40).joinToString(separator = "") { "消息${it}。" }
-
-        assertTrue(shouldCollapseMessageContent(longContent))
-        assertFalse(shouldCollapseMessageContent("短消息"))
+    fun conversationMessagesFoldLaterAndShowMoreThanToolAndSystemMessages() {
+        fun message(role: CodingMessageRole, content: String) = CodingMessage("m", role, content, null)
+        for (role in listOf(CodingMessageRole.User, CodingMessageRole.Assistant)) {
+            assertFalse(message(role, "长".repeat(600)).isCollapsible())
+            assertTrue(message(role, "长".repeat(601)).isCollapsible())
+            assertFalse(message(role, "\n".repeat(15)).isCollapsible())
+            assertTrue(message(role, "\n".repeat(16)).isCollapsible())
+            assertEquals(12, message(role, "").collapsedMaxLines())
+        }
+        for (role in listOf(CodingMessageRole.System, CodingMessageRole.Tool, CodingMessageRole.Unknown)) {
+            assertFalse(message(role, "长".repeat(120)).isCollapsible())
+            assertTrue(message(role, "长".repeat(121)).isCollapsible())
+            assertFalse(message(role, "\n".repeat(5)).isCollapsible())
+            assertTrue(message(role, "\n".repeat(6)).isCollapsible())
+            assertEquals(6, message(role, "").collapsedMaxLines())
+        }
     }
 
     @Test
