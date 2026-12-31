@@ -7,6 +7,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
@@ -41,6 +42,139 @@ class CodingConversationControllerTest {
     }
 
     @Test
+    fun turnNoticesAreScopedSafeAndHandOffToHistory() = runTest {
+        val repo = FakeCodingConversationRepository(emptyList())
+        val controller = CodingConversationController("session_a", repo, this)
+        controller.start()
+        advanceUntilIdle()
+        fun event(kind: String, id: String, session: String = "session_a", turn: String = "t") {
+            val type = if (kind == "retrying") "coding.session.updated" else "coding.message.failed"
+            repo.emit(RemoteEventPayload(null, null, type, JSONObject()
+                .put("sessionId", session).put("turnId", turn).put("noticeId", id)
+                .put("noticeKind", kind).put("noticeText", "private provider details")))
+        }
+
+        event("retrying", "retry")
+        advanceUntilIdle()
+        assertEquals(true, controller.state.value.turnNotice?.text?.contains("重试"))
+        event("quota", "n1")
+        event("interrupted", "other", "different_session")
+        advanceUntilIdle()
+        assertEquals(remoteErrorText("turn_quota"), controller.state.value.turnNotice?.text)
+        assertEquals(true, controller.state.value.turnNotice?.text?.contains("额度"))
+        assertEquals(false, controller.state.value.generating)
+
+        val message = CodingMessage("n1", CodingMessageRole.System, "额度已用完", null)
+        repo.refreshedMessages = listOf(message)
+        event("failed", "n1")
+        advanceUntilIdle()
+        event("quota", "n1")
+        advanceUntilIdle()
+        assertEquals(null, controller.state.value.turnNotice)
+        assertEquals(listOf(message), controller.state.value.messages)
+        event("interrupted", "n2", turn = "t2")
+        advanceUntilIdle()
+        assertEquals("当前响应已中断。", controller.state.value.turnNotice?.text)
+        event("quota", "n1")
+        advanceUntilIdle()
+        assertEquals("n2", controller.state.value.turnNotice?.id)
+        controller.stop()
+    }
+
+    @Test
+    fun delayedFailureCannotOverrideNewRetryAndIdleAnswerClearsItAfterReconnect() = runTest {
+        val repo = FakeCodingConversationRepository(emptyList())
+        val controller = CodingConversationController("session_a", repo, this)
+        controller.start()
+        advanceUntilIdle()
+        val failure = RemoteEventPayload(null, null, "coding.message.failed", JSONObject()
+            .put("sessionId", "session_a").put("turnId", "old").put("noticeId", "n1").put("noticeKind", "quota"))
+        repo.emit(failure)
+        advanceUntilIdle()
+        assertEquals("n1", controller.state.value.turnNotice?.id)
+        repo.emit(RemoteEventPayload(null, null, "coding.session.updated", JSONObject()
+            .put("sessionId", "session_a").put("turnId", "new").put("turnStarted", true)))
+        repo.emit(RemoteEventPayload(null, null, "coding.session.updated", JSONObject()
+            .put("sessionId", "session_a").put("turnId", "new").put("noticeId", "r").put("noticeKind", "retrying")))
+        repo.emit(failure)
+        advanceUntilIdle()
+        assertEquals("r", controller.state.value.turnNotice?.id)
+        repo.refreshedMessages = listOf(CodingMessage("answer", CodingMessageRole.Assistant, "完成", null, turnId = "new"))
+        repo.snapshotGenerating = false
+        controller.reload()
+        advanceUntilIdle()
+        assertEquals(null, controller.state.value.turnNotice)
+        assertEquals(false, controller.state.value.generating)
+        controller.stop()
+    }
+
+    @Test
+    fun aCompletionSeenInIdleHistoryCannotEndTheNextSendBeforeAcceptance() = runTest {
+        val answer = CodingMessage("answer", CodingMessageRole.Assistant, "完成", null, turnId = "old")
+        val compacted = CodingMessage("compact", CodingMessageRole.System, "上下文已压缩", null, turnId = "old", noticeKind = "compacted")
+        val plan = CodingMessage("plan", CodingMessageRole.System, "计划模式已关闭", null)
+        val repo = FakeCodingConversationRepository(listOf(answer, compacted, plan)).apply {
+            snapshotGenerating = false
+            sendGate = CompletableDeferred()
+        }
+        val controller = CodingConversationController("session_a", repo, this)
+        controller.start()
+        advanceUntilIdle()
+        repo.snapshotGenerating = null
+        controller.send("下一轮")
+        runCurrent()
+        repo.emit(RemoteEventPayload(null, null, "coding.message.completed",
+            JSONObject().put("sessionId", "session_a").put("turnId", "old")))
+        runCurrent()
+        repo.sendGate!!.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(true, controller.state.value.generating)
+        repo.emit(RemoteEventPayload(null, null, "coding.message.completed",
+            JSONObject().put("sessionId", "session_a").put("turnId", "new")))
+        advanceUntilIdle()
+        assertEquals(false, controller.state.value.generating)
+        controller.stop()
+    }
+
+    @Test
+    fun aFreshTrackerIgnoresTheTurnAlreadyFinishedInTheChat() = runTest {
+        val failure = CodingMessage("failed", CodingMessageRole.System, "额度不足", null, turnId = "old", noticeKind = "quota")
+        val repo = FakeCodingConversationRepository(listOf(failure)).apply { snapshotGenerating = false }
+        val controller = CodingConversationController("session_a", repo, this)
+        controller.start()
+        advanceUntilIdle()
+        val tracker = RemoteTaskTracker()
+        tracker.add(repo.mode, "session_a", controller.state.value.latestAssistantMessageId, controller.lastEndedTurnId)
+        repo.snapshotGenerating = null
+        controller.send("新任务")
+        advanceUntilIdle()
+        val late = RemoteEventPayload(null, null, "coding.message.failed",
+            JSONObject().put("sessionId", "session_a").put("turnId", "old"))
+        repo.emit(late)
+        advanceUntilIdle()
+        assertEquals(true, controller.state.value.generating)
+        assertEquals(RemoteTaskEventAction.Ignore, tracker.handle(late))
+        assertEquals(RemoteTaskEventAction.Completed, tracker.handle(RemoteEventPayload(null, null, "coding.message.completed",
+            JSONObject().put("sessionId", "session_a").put("turnId", "new"))))
+        controller.stop()
+    }
+
+    @Test
+    fun rejectedSendShowsQuotaEvenBeforeTheTurnExists() = runTest {
+        val repo = FakeCodingConversationRepository(emptyList()).apply {
+            nextSendResult = CodingSendResult(CodingSendState.Error, errorCode = "turn_quota")
+        }
+        val controller = CodingConversationController("session_a", repo, this)
+        controller.start()
+        advanceUntilIdle()
+        controller.send("hello")
+        advanceUntilIdle()
+        assertEquals(true, controller.state.value.composerStatusText?.contains("额度"))
+        assertEquals(emptyList<CodingMessage>(), controller.state.value.messages)
+        controller.stop()
+    }
+
+    @Test
     fun start_loadsInitialMessages() = runTest {
         val repository = FakeCodingConversationRepository(
             initialMessages = listOf(CodingMessage("message_a", CodingMessageRole.Assistant, "ready", null)),
@@ -53,6 +187,78 @@ class CodingConversationControllerTest {
         assertEquals(CodingLoadState.Loaded, controller.state.value.loadState)
         assertEquals("message_a", controller.state.value.messages.single().id)
         controller.stop()
+    }
+
+    @Test
+    fun foregroundCheckOnlyReloadsChangedHistoryAndKeepsUnchangedRowsStill() = runTest {
+        val first = CodingMessage("a", CodingMessageRole.Assistant, "first", null)
+        val last = CodingMessage("b", CodingMessageRole.System, "mode", null)
+        val initial = pagedResult(listOf(first, last)).copy(historyRevision = "v1", generating = true)
+        val peek = initial.copy(items = listOf(last))
+        val updated = initial.copy(items = listOf(first.copy(content = "edited"), last), historyRevision = "v2")
+        val repo = FakeCodingConversationRepository(emptyList(), mode = CodingRemoteMode.Office).apply {
+            pageResults = mutableListOf(initial, peek, peek.copy(state = CodingLoadState.Error),
+                peek.copy(historyRevision = "v2"), updated, updated.copy(generating = false), updated.copy(generating = false))
+        }
+        val controller = CodingConversationController("session_a", repo, this)
+        controller.start()
+        val before = controller.state.value
+        repeat(2) { controller.checkForUpdates() }
+        assertEquals(3, repo.loadCount)
+        assertEquals(before, controller.state.value)
+        controller.checkForUpdates()
+        assertEquals("edited", controller.state.value.messages.first().content)
+        controller.checkForUpdates()
+        assertEquals(false, controller.state.value.generating)
+        assertEquals(1L, controller.state.value.scrollToLatestGeneration)
+        assertEquals(7, repo.loadCount)
+        controller.stop()
+    }
+
+    @Test
+    fun foregroundCheckKeepsReadingPositionAndDoesNotReplaceOlderPages() = runTest {
+        val first = CodingMessage("old", CodingMessageRole.Assistant, "old", null)
+        val last = CodingMessage("new", CodingMessageRole.Assistant, "new", null)
+        val repo = FakeCodingConversationRepository(emptyList()).apply {
+            pageResults = mutableListOf(
+                pagedResult(listOf(first), hasNewer = true, tailConnected = false).copy(tailMessageId = "previous"),
+                pagedResult(listOf(last)),
+            )
+        }
+        val controller = CodingConversationController("session_a", repo, this)
+        controller.start()
+        controller.updateReaderAtBottom(false)
+        controller.checkForUpdates()
+        controller.checkForUpdates()
+        assertEquals(listOf(first), controller.state.value.messages)
+        assertEquals(true, controller.state.value.hasNewMessagesAwayFromBottom)
+        assertEquals(0L, controller.state.value.scrollToLatestGeneration)
+        assertEquals(2, repo.loadCount)
+        controller.stop()
+    }
+
+    @Test
+    fun aSlowForegroundCheckCannotReplaceOrRepeatALiveRefresh() = runTest {
+        val first = CodingMessage("a", CodingMessageRole.Assistant, "partial", null)
+        val last = first.copy(content = "completed")
+        val repo = FakeCodingConversationRepository(listOf(first)).apply {
+            blockedPageLoadNumber = 2
+            pageLoadGate = CompletableDeferred()
+        }
+        val controller = CodingConversationController("session_a", repo, this)
+        controller.start()
+        launch { controller.checkForUpdates() }
+        runCurrent()
+        repo.refreshedMessages = listOf(last)
+        repo.emitCurrentSessionUpdated()
+        runCurrent()
+        assertEquals(listOf(last), controller.state.value.messages)
+        repo.pageLoadGate?.complete(Unit)
+        advanceUntilIdle()
+        controller.stop()
+        controller.checkForUpdates()
+        assertEquals(3, repo.loadCount)
+        assertEquals(listOf(last), controller.state.value.messages)
     }
 
     @Test

@@ -1,9 +1,14 @@
 package com.mycodex.mobile.relay
 
+import com.mycodex.mobile.coding.CodingLoadState
+import com.mycodex.mobile.coding.CodingMessage
+import com.mycodex.mobile.coding.CodingMessagePageResult
+import com.mycodex.mobile.coding.CodingMessageRole
 import com.mycodex.mobile.coding.CodingRemoteMode
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -152,13 +157,67 @@ class RemoteTaskTrackerTest {
         assertEquals(1, task.queued)
         val failure = completedEvent().copy(eventType = "coding.message.failed", operationId = "a")
         assertEquals(RemoteTaskEventAction.Refresh, tracker.handle(failure))
-        assertEquals(0, task.queued)
+        val next = tracker.task(mode, "session_a")!!
+        assertNotSame("The previous task's in-flight page must no longer match", task, next)
+        assertEquals(0, next.queued)
         tracker.handleSnapshot(mode, "session_a", "reply", true)
         assertEquals(RemoteTaskEventAction.Ignore, tracker.handle(failure.copy(operationId = null,
             payload = JSONObject().put("sessionId", "session_a").put("turnId", "a"))))
         assertTrue(tracker.hasTasks)
         assertEquals(RemoteTaskEventAction.Completed, tracker.handle(completedEvent().copy(operationId = "b")))
         assertFalse(tracker.hasTasks)
+    }
+
+    @Test fun replayedFailureDoesNotStopTheNextTask() {
+        val tracker = RemoteTaskTracker()
+        val failure = completedEvent().copy(eventType = "coding.message.failed", operationId = "a")
+        tracker.add(CodingRemoteMode.Coding, "session_a", null)
+        assertEquals(RemoteTaskEventAction.Stop, tracker.handle(failure))
+        tracker.clearTasks() // The foreground service stopped after the last task.
+        val early = failure.copy(operationId = "early")
+        assertEquals(RemoteTaskEventAction.Ignore, tracker.handle(early))
+        tracker.add(CodingRemoteMode.Coding, "session_a", null)
+        assertEquals(RemoteTaskEventAction.Ignore, tracker.handle(early))
+        assertEquals(RemoteTaskEventAction.Ignore, tracker.handle(failure))
+        tracker.handleSnapshot(CodingRemoteMode.Coding, "session_a", "late reply", false, "a")
+        assertTrue(tracker.hasTasks)
+        tracker.handleSnapshot(CodingRemoteMode.Coding, "session_a", "late reply", true)
+        assertEquals(RemoteTaskEventAction.Refresh,
+            tracker.handleSnapshot(CodingRemoteMode.Coding, "session_a", "late reply", false, "a"))
+        assertTrue(tracker.hasTasks)
+        assertEquals(RemoteTaskEventAction.Completed, tracker.handle(completedEvent().copy(operationId = "b")))
+        tracker.clear() // Signing out or selecting another target revokes monitoring.
+        tracker.add(CodingRemoteMode.Coding, "session_a", null)
+        assertEquals(RemoteTaskEventAction.Stop, tracker.handle(failure))
+    }
+
+    @Test fun aTurnEndedByAnIdleSnapshotCannotStopTheNextTask() {
+        val tracker = RemoteTaskTracker()
+        val mode = CodingRemoteMode.Coding
+        val reply = CodingMessage("answer", CodingMessageRole.Assistant, "部分回复", null, turnId = "a")
+        val failure = CodingMessage("failure", CodingMessageRole.System, "额度不足", null, turnId = "a", noticeKind = "quota")
+        val compacted = CodingMessage("compacted", CodingMessageRole.System, "上下文已压缩", null, turnId = "a", noticeKind = "compacted")
+        val local = CodingMessage("local", CodingMessageRole.System, "已创建分叉", null)
+        for (items in listOf(listOf(reply), listOf(reply, failure), listOf(reply, compacted), listOf(reply, failure, local))) {
+            tracker.clear()
+            tracker.add(mode, "session_a", null)
+            val page = CodingMessagePageResult(CodingLoadState.Loaded, items,
+                generating = false, latestAssistantMessageId = reply.id)
+            assertEquals("a", page.terminalTurnId)
+            assertEquals(null, page.copy(items = listOf(reply, compacted.copy(turnId = "b"), local)).terminalTurnId)
+            assertEquals(null, page.copy(generating = true).terminalTurnId)
+            assertEquals(null, page.copy(generating = null).terminalTurnId)
+            assertEquals(null, page.copy(tailConnected = false).terminalTurnId)
+            assertEquals(RemoteTaskEventAction.Stop,
+                tracker.handleSnapshot(mode, "session_a", page.latestAssistantMessageId, page.generating, page.terminalTurnId))
+            tracker.clearTasks()
+            tracker.add(mode, "session_a", reply.id)
+            val event = completedEvent().copy(eventType = if (failure in items) "coding.message.failed" else "coding.message.completed")
+            event.payload.put("turnId", "a")
+            assertEquals(RemoteTaskEventAction.Ignore, tracker.handle(event))
+            assertTrue(tracker.hasTasks)
+            assertEquals(RemoteTaskEventAction.Completed, tracker.handle(completedEvent().copy(operationId = "b")))
+        }
     }
 
     @Test fun uncertainSendDoesNotMonitorIdleHistoryForever() {

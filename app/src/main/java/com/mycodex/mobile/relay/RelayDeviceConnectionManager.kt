@@ -400,9 +400,6 @@ class RelayDeviceConnectionManager(
 
     private fun completePending(event: RemoteEventPayload?) { pending.values.forEach { it.complete(event) }; pending.clear() }
 
-    private fun RemoteCommandPayload.messageListSingleFlightKey(): String? =
-        if (commandType.endsWith(".messages.list")) "$commandType:$payload" else null
-
     private data class InvalidatedConnection(
         val webSocket: WebSocket?,
         val channel: SecureRelayChannel?,
@@ -433,6 +430,10 @@ internal class RelayGenerationState {
         }
     }
 }
+
+// A short pre-send lookup must not cancel a longer foreground check with the same payload, or vice versa.
+internal fun RemoteCommandPayload.messageListSingleFlightKey(): String? =
+    if (commandType.endsWith(".messages.list")) "$commandType:$timeoutMillis:$payload" else null
 
 internal class RemoteCommandSingleFlight<T> {
     private val operations = ConcurrentHashMap<String, CompletableDeferred<T>>()

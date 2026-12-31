@@ -36,7 +36,7 @@ import kotlinx.coroutines.launch
 
 class RemoteTaskForegroundService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val tracker = RemoteTaskTracker()
+    private val tracker get() = app.remoteTasks
     private val pendingChecks = mutableSetOf<RemoteTaskTracker.Task>()
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private var hostId: String? = null
@@ -109,7 +109,8 @@ class RemoteTaskForegroundService : Service() {
             RemoteTaskStep.Track -> {
                 val taskMode = checkNotNull(mode)
                 if (tracker.task(taskMode, sessionId) == null) {
-                    tracker.add(taskMode, sessionId, intent?.getStringExtra(EXTRA_ASSISTANT_MESSAGE_ID))
+                    tracker.add(taskMode, sessionId, intent.getStringExtra(EXTRA_ASSISTANT_MESSAGE_ID),
+                        intent.getStringExtra(EXTRA_LAST_ENDED_TURN_ID))
                     tracker.task(taskMode, sessionId)?.let(pendingChecks::add)
                     wake.trySend(Unit)
                 }
@@ -140,7 +141,7 @@ class RemoteTaskForegroundService : Service() {
     }
 
     private fun clearTasks() {
-        tracker.clear()
+        tracker.clearTasks()
         pendingChecks.clear()
         eventJob?.cancel()
         reconnectJob?.cancel()
@@ -150,8 +151,7 @@ class RemoteTaskForegroundService : Service() {
     }
 
     override fun onDestroy() {
-        eventJob?.cancel()
-        reconnectJob?.cancel()
+        clearTasks()
         statusTone?.release()
         serviceScope.cancel()
         notices.setMonitoring(false, drainLastTask)
@@ -230,7 +230,7 @@ class RemoteTaskForegroundService : Service() {
         val result = CodingRemoteRepository(manager, mode = task.mode).loadMessagePage(task.sessionId)
         if (!isCurrentSelection() || connection !== manager || tracker.task(task.mode, task.sessionId) !== task) return true
         if (manager.connectionEpoch != epoch || result.state != CodingLoadState.Loaded) return false
-        val action = tracker.handleSnapshot(task.mode, task.sessionId, result.latestAssistantMessageId, result.generating)
+        val action = tracker.handleSnapshot(task.mode, task.sessionId, result.latestAssistantMessageId, result.generating, result.terminalTurnId)
         if (!tracker.hasTasks) stopMonitoring(afterTask = true)
         return action != RemoteTaskEventAction.Refresh && !task.awaitingStart
     }
@@ -328,6 +328,7 @@ class RemoteTaskForegroundService : Service() {
         private const val EXTRA_MODE = "mode"
         private const val EXTRA_QUEUED = "queued"
         private const val EXTRA_ASSISTANT_MESSAGE_ID = "assistant_message_id"
+        private const val EXTRA_LAST_ENDED_TURN_ID = "last_ended_turn_id"
         private const val NOTIFICATION_ID = 1001
         private const val RECONNECT_INTERVAL_MILLIS = 5_000L
 
@@ -338,6 +339,7 @@ class RemoteTaskForegroundService : Service() {
             latestAssistantMessageId: String?,
             hostId: String?,
             generation: Long,
+            lastEndedTurnId: String? = null,
         ) {
             val selection = (context.applicationContext as MyCodexApplication).deviceSelection
             try {
@@ -345,7 +347,8 @@ class RemoteTaskForegroundService : Service() {
                     ContextCompat.startForegroundService(
                         context,
                         intent(context, ACTION_START, sessionId, mode, hostId, generation)
-                            .putExtra(EXTRA_ASSISTANT_MESSAGE_ID, latestAssistantMessageId),
+                            .putExtra(EXTRA_ASSISTANT_MESSAGE_ID, latestAssistantMessageId)
+                            .putExtra(EXTRA_LAST_ENDED_TURN_ID, lastEndedTurnId),
                     )
                 }
             } catch (ex: IllegalStateException) {

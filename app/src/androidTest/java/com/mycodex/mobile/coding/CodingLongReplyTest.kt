@@ -7,16 +7,20 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
 import androidx.test.platform.app.InstrumentationRegistry
 import com.mycodex.mobile.NativeControlsTestActivity
 import com.mycodex.mobile.relay.RemoteCommandGateway
@@ -36,6 +40,8 @@ class CodingLongReplyTest {
     @get:Rule val compose = createAndroidComposeRule<NativeControlsTestActivity>()
 
     private val replies = linkedMapOf("first" to lines(200))
+    private val notices = linkedMapOf<String, String>()
+    private var peeks = 0
     private val remote = object : RemoteCommandGateway, RemoteEventSource {
         override val remoteEvents = MutableSharedFlow<RemoteEventPayload>(extraBufferCapacity = 8)
         override suspend fun sendCommand(command: RemoteCommandPayload): RemoteEventPayload {
@@ -44,10 +50,104 @@ class CodingLongReplyTest {
                     JSONObject().put("capabilities", JSONArray().put("conversation.messages.pagination.v1")))
             }
             check(command.commandType == "coding.messages.list")
-            val messages = JSONArray().put(JSONObject().put("id", "question").put("role", "user").put("content", "问题"))
+            val messages = JSONArray()
+            notices.forEach { (id, text) -> messages.put(JSONObject().put("id", id).put("role", "system").put("content", text)) }
+            if (replies.isNotEmpty()) messages.put(JSONObject().put("id", "question").put("role", "user").put("content", "问题"))
             replies.forEach { (id, text) -> messages.put(JSONObject().put("id", id).put("role", "assistant").put("content", text)) }
+            val page = if (command.payload.optInt("limit") == 1) {
+                peeks++
+                JSONArray().apply { messages.optJSONObject(messages.length() - 1)?.let { put(it) } }
+            } else messages
             return RemoteEventPayload(command.requestId, null, "coding.messages.list.result",
-                JSONObject().put("messages", messages).put("tailConnected", true).put("generating", false))
+                JSONObject().put("messages", page).put("tailConnected", true).put("generating", false))
+        }
+    }
+
+    @Test fun anOpenConversationCatchesUpWhenTheReplyArrivesWithoutAnotherEvent() {
+        replies["first"] = "之前的回复"
+        open()
+        // A change event can arrive before the host's history includes the reply.
+        announceChange()
+        compose.runOnIdle { replies["second"] = "刚收到的回复" }
+        compose.mainClock.advanceTimeBy(16_000)
+        compose.waitForIdle()
+        compose.runOnIdle {
+            assertTrue("The open conversation still shows only the previous reply",
+                compose.activity.window.decorView.findViewWithTag<View>("coding_message_second")?.isShown == true)
+            assertEquals("刚收到的回复", body("second").text.toString())
+        }
+        assertAtEnd()
+    }
+
+    @Test fun checksStopInBackgroundAndOfflineAndAnEditedReplyKeepsTheReadersPlace() {
+        open()
+        compose.activityRule.scenario.moveToState(Lifecycle.State.STARTED)
+        compose.mainClock.advanceTimeBy(16_000)
+        compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
+        compose.runOnIdle { canOperate = false }
+        compose.waitForIdle()
+        compose.mainClock.advanceTimeBy(16_000)
+        compose.runOnIdle {
+            assertEquals(0, peeks)
+            canOperate = true
+        }
+        compose.waitForIdle()
+        list().performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, -3000f) }
+        compose.waitForIdle()
+        val position = scrollPosition()
+        compose.runOnIdle { replies["first"] = lines(270) }
+        compose.mainClock.advanceTimeBy(16_000)
+        compose.waitForIdle()
+        compose.runOnIdle {
+            assertTrue(peeks > 0)
+            assertEquals(lines(270), body("first").text.toString())
+        }
+        assertEquals(position, scrollPosition(), 0f)
+    }
+
+    @Test fun reconnectFollowsANewReplyWhenTheReaderWasAtTheBottom() {
+        open()
+        assertAtEnd()
+        compose.runOnIdle {
+            replies["second"] = lines(240)
+            foregroundRefreshToken++
+        }
+        compose.waitForIdle()
+        assertAtEnd()
+        compose.runOnIdle { assertTrue(row("second").isShown) }
+    }
+
+    @Test fun liveQuotaAlertHandsOffToOneReadableHistoryMessage() {
+        replies.clear()
+        notices["session"] = "已切换到会话：主线：测试发送"
+        open("session")
+        val quota = "模型额度已用完，请等待额度恢复或切换账号。"
+        val alert = hasText(quota) and SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite)
+        compose.runOnIdle {
+            assertTrue(remote.remoteEvents.tryEmit(RemoteEventPayload(null, null, "coding.message.failed",
+                JSONObject().put("sessionId", "session").put("turnId", "turn")
+                    .put("noticeId", "failure").put("noticeKind", "quota").put("noticeText", "private details"))))
+        }
+        compose.onNode(alert).assertExists()
+        notices["failure"] = quota
+        announceChange()
+        compose.waitUntil(5_000) { compose.activity.window.decorView.findViewWithTag<View>("coding_message_failure") != null }
+        compose.onNode(alert).assertDoesNotExist()
+        compose.runOnIdle { assertEquals("系统：$quota", row("failure").contentDescription.toString()) }
+    }
+
+    @Test fun systemMessagesAreVisibleAndHaveAccessibleNamesBeforeAnyReply() {
+        replies.clear()
+        notices["session"] = "已切换到会话：主线：测试发送"
+        notices["branch"] = "当前分支：主线"
+        notices["failure"] = "额度已用完，请稍后再试或切换账号。"
+        open("failure")
+        compose.runOnIdle {
+            notices.forEach { (id, text) ->
+                assertTrue(row(id).isShown)
+                assertEquals(text, body(id).text.toString())
+                assertEquals("系统：$text", row(id).contentDescription.toString())
+            }
         }
     }
 
@@ -165,6 +265,8 @@ class CodingLongReplyTest {
     private val draft = CodingDraftViewModel()
     private var keyboardHeight by mutableStateOf(0)
     private var shown by mutableStateOf(true)
+    private var foregroundRefreshToken by mutableStateOf(0)
+    private var canOperate by mutableStateOf(true)
 
     private fun leaveAndReturn(meanwhile: () -> Unit) {
         compose.runOnIdle { shown = false }
@@ -179,7 +281,8 @@ class CodingLongReplyTest {
         val repository = CodingRemoteRepository(remote)
         compose.setContent {
             if (shown) CodingMessageListPage("session", "device", "标题", repository = repository,
-                contentPadding = PaddingValues(bottom = keyboardHeight.dp), retainedDraft = draft)
+                contentPadding = PaddingValues(bottom = keyboardHeight.dp), retainedDraft = draft,
+                foregroundRefreshToken = foregroundRefreshToken, canOperate = canOperate)
         }
         compose.waitUntil(5_000) { compose.activity.window.decorView.findViewWithTag<View>("coding_message_$expected") != null }
         compose.waitForIdle()

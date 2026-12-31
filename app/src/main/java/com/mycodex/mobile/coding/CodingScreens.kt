@@ -69,6 +69,9 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.mycodex.mobile.TitledAlertDialog
 import com.mycodex.mobile.AppFocusTarget
@@ -85,6 +88,7 @@ import com.mycodex.mobile.adjacentItemId
 import com.mycodex.mobile.destructiveTextButtonColors
 import com.mycodex.mobile.devices.ManagedDevice
 import com.mycodex.mobile.relay.RemoteTaskForegroundService
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
@@ -1287,7 +1291,7 @@ fun CodingMessageListPage(
     var trackingRequested by remember(controller) { mutableStateOf(false) }
     fun trackTask() {
         RemoteTaskForegroundService.start(context, sessionId, mode, controller.state.value.latestAssistantMessageId,
-            deviceId, selectionGeneration)
+            deviceId, selectionGeneration, controller.lastEndedTurnId)
         trackingRequested = true
     }
 
@@ -1306,6 +1310,17 @@ fun CodingMessageListPage(
         if (controllerStarted) controller.reload() else {
             controller.start()
             controllerStarted = true
+        }
+    }
+
+    val owner = LocalLifecycleOwner.current
+    LaunchedEffect(controller, owner, canOperate, completeMessage != null, state.generating) {
+        if (!canOperate || completeMessage != null) return@LaunchedEffect
+        owner.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                delay(if (state.generating) 3_000L else 10_000L)
+                controller.checkForUpdates()
+            }
         }
     }
 
@@ -1564,6 +1579,16 @@ fun CodingMessageListPage(
         }
         if (state.needsRetryLatest) {
             TextButton(onClick = controller::retryGoToLatest, enabled = canOperate, modifier = Modifier.fillMaxWidth()) { Text("重试转到底部") }
+        }
+        state.turnNotice?.let { notice ->
+            Text(
+                text = notice.text,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                    .semantics { liveRegion = LiveRegionMode.Polite },
+            )
         }
         state.historyErrorText?.let { errorText ->
             Text(

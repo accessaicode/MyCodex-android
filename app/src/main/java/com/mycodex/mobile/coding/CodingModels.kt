@@ -248,6 +248,16 @@ enum class CodingApprovalMode {
     FullAccess,
 }
 
+data class TurnNotice(val id: String?, val turnId: String?, val kind: String, val text: String) {
+    fun coveredBy(messages: List<CodingMessage>, idleTail: Boolean = false): Boolean = messages.any {
+        it.id == id || (kind == "retrying" && turnId != null && it.turnId == turnId &&
+            (it.endsTurn() || (idleTail && it.role == CodingMessageRole.Assistant)))
+    }
+}
+
+internal fun CodingMessage.endsTurn() = role == CodingMessageRole.System &&
+    noticeKind != null && noticeKind != "compacted" && noticeKind != "retrying" && turnNoticeText(noticeKind) != null
+
 data class CodingConversationState(
     val loadState: CodingLoadState = CodingLoadState.Unavailable,
     val messages: List<CodingMessage> = emptyList(),
@@ -270,6 +280,7 @@ data class CodingConversationState(
     val scrollToLatestGeneration: Long = 0L,
     val needsRetryLatest: Boolean = false,
     val composerStatusText: String? = null,
+    val turnNotice: TurnNotice? = null,
     /** Why the last history load failed while messages are already shown (paging, refresh or going to the latest). */
     val historyErrorText: String? = null,
     val errorCode: String? = null,
@@ -327,6 +338,7 @@ data class CodingMessage(
     val contentTruncated: Boolean = false,
     val contentUtf8ByteCount: Long = content.toByteArray(Charsets.UTF_8).size.toLong(),
     val contentVersion: String? = null,
+    val noticeKind: String? = null,
 )
 
 enum class RemoteHostCapabilityState { Unknown, Supported, Legacy }
@@ -348,7 +360,18 @@ data class CodingMessagePageResult(
     val anchorFound: Boolean = true,
     val resolvedAnchorMessageId: String? = null,
     val capabilityState: RemoteHostCapabilityState = RemoteHostCapabilityState.Unknown,
-)
+) {
+    internal val terminalTurnId: String?
+        get() {
+            if (!tailConnected || generating != false) return null
+            // Local notices can follow the turn, and compaction is listed after that turn's reply.
+            val turnId = items.lastOrNull {
+                it.role != CodingMessageRole.System || it.turnId != null || it.noticeKind != null
+            }?.turnId ?: return null
+            val last = items.lastOrNull { it.turnId == turnId && it.noticeKind != "compacted" } ?: return null
+            return turnId.takeIf { last.role == CodingMessageRole.Assistant || last.endsTurn() }
+        }
+}
 
 data class CodingMessageContentResult(
     val state: CodingLoadState,
@@ -433,6 +456,23 @@ fun threadOperationFailureText(operationName: String, errorCode: String): String
 
 internal fun remoteWriteErrorText(code: String): String = remoteErrorText(code)
 
+// Never display a provider's raw error. It can contain the request URL or credentials.
+internal fun turnNoticeText(kind: String): String? = when (kind) {
+    "quota" -> "模型额度已用完，请等待额度恢复或切换账号。"
+    "rate_limit" -> "请求过于频繁，请稍后重试。"
+    "context" -> "会话上下文已达上限，请压缩上下文或新建会话。"
+    "auth" -> "模型服务认证失败，请检查登录状态或 API Key。"
+    "model" -> "当前模型不可用，请检查模型名称或切换模型。"
+    "network" -> "无法连接模型服务，请检查网络后重试。"
+    "busy" -> "模型服务暂时繁忙，请稍后重试。"
+    "permission" -> "没有使用该模型的权限，请检查账号权限。"
+    "retrying" -> "请求暂未成功，正在自动重试。"
+    "failed" -> "本轮请求失败，请在电脑端查看详情。"
+    "interrupted" -> "当前响应已中断。"
+    "compacted" -> "会话上下文已压缩。"
+    else -> null
+}
+
 /**
  * Chinese text for a host or connection error code, for "<操作>失败：<原因>" and load failures.
  * Codes this version does not know are shown as sent so they can still be reported.
@@ -473,7 +513,7 @@ fun remoteErrorText(code: String?): String = when (val value = code?.trim().orEm
     "messages_not_loaded", "content_not_loaded", "workspaces_not_loaded", "sessions_not_loaded",
     "settings_not_loaded", "attachments_not_loaded", "account_not_loaded",
     -> "无法识别电脑返回的内容，请更新 MyCodex 后重试。"
-    else -> value
+    else -> if (value.startsWith("turn_")) turnNoticeText(value.removePrefix("turn_")) ?: value else value
 }
 
 fun turnTrimSummaryText(turnIndex: Int, trimTurnsAfterTurn: Int, targetName: String): String {

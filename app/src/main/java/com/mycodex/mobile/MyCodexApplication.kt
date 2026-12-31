@@ -9,6 +9,7 @@ import com.mycodex.mobile.devices.DeviceSelectionCoordinator
 import com.mycodex.mobile.coding.CodingLoadState
 import com.mycodex.mobile.coding.CodingRemoteRepository
 import com.mycodex.mobile.relay.RemoteTaskForegroundService
+import com.mycodex.mobile.relay.RemoteTaskTracker
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.map
@@ -41,6 +42,8 @@ class MyCodexApplication : Application() {
     internal var leftScreen = true
     internal val cloudNotices by lazy { com.mycodex.mobile.cloud.CloudNotices(applicationContext, cloudDirectory, applicationScope) }
     internal val cloudDirectory by lazy { CloudDirectory(applicationContext, deviceIdentityStore) }
+    // The service can stop and be recreated between two turns on the same target.
+    internal val remoteTasks = RemoteTaskTracker()
 
     override fun onCreate() {
         super.onCreate()
@@ -88,6 +91,7 @@ class MyCodexApplication : Application() {
                 } else false
             },
             revokeMonitoring = {
+                remoteTasks.clear()
                 notificationSounds.bind(null)
                 RemoteTaskForegroundService.revoke(this)
             },

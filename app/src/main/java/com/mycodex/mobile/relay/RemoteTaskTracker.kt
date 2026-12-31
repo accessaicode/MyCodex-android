@@ -11,9 +11,8 @@ internal enum class RemoteTaskEventAction {
 
 internal class RemoteTaskTracker {
     class Task(val mode: CodingRemoteMode, val sessionId: String, var latestAssistant: String?) {
-        var startedAt = System.currentTimeMillis()
+        val startedAt = System.currentTimeMillis()
         var queued = 0
-        val finishedTurns = mutableSetOf<String>()
         var waitingForQueuedTurn = false
         var idleChecks = 0
         var receivedAssistant = false
@@ -21,16 +20,27 @@ internal class RemoteTaskTracker {
         val awaitingStart get() = !observedRunning && !receivedAssistant
     }
     private val tasks = mutableMapOf<RemoteTaskKey, Task>()
+    private val recentEnds = linkedSetOf<Pair<RemoteTaskKey, String>>()
     fun activeTasks() = tasks.values.toList()
     fun task(mode: CodingRemoteMode, sessionId: String) = tasks[RemoteTaskKey(mode, sessionId)]
 
     val hasTasks: Boolean
         get() = tasks.isNotEmpty()
 
-    fun clear() { tasks.clear() }
+    fun clearTasks() = tasks.clear()
 
-    fun add(mode: CodingRemoteMode, sessionId: String, latestAssistantMessageId: String?) {
-        tasks.getOrPut(RemoteTaskKey(mode, sessionId)) { Task(mode, sessionId, latestAssistantMessageId) }
+    fun clear() {
+        clearTasks()
+        recentEnds.clear()
+    }
+
+    fun add(mode: CodingRemoteMode, sessionId: String, latestAssistantMessageId: String?, lastEndedTurnId: String? = null) {
+        val key = RemoteTaskKey(mode, sessionId)
+        tasks.getOrPut(key) {
+            // The chat can have read the previous result before this service first subscribed.
+            if (lastEndedTurnId != null) recordEnd(key, lastEndedTurnId)
+            Task(mode, sessionId, latestAssistantMessageId)
+        }
     }
 
     fun remove(mode: CodingRemoteMode, sessionId: String) {
@@ -38,33 +48,37 @@ internal class RemoteTaskTracker {
     }
 
     fun handle(event: RemoteEventPayload): RemoteTaskEventAction {
-        val sessionId = event.payload.optString("sessionId")
-        val task = tasks.keys.firstOrNull { it.sessionId == sessionId && event.eventType.startsWith("${it.mode.eventPrefix}.") }
+        val sessionId = event.payload.nonBlankString("sessionId") ?: return RemoteTaskEventAction.Ignore
+        val mode = CodingRemoteMode.entries.firstOrNull { event.eventType.startsWith("${it.eventPrefix}.") }
             ?: return RemoteTaskEventAction.Ignore
+        val task = RemoteTaskKey(mode, sessionId)
         val action = when (event.eventType) {
             task.mode.event("session.updated") -> RemoteTaskEventAction.Refresh
             task.mode.event("message.completed") -> RemoteTaskEventAction.Completed
             task.mode.event("message.failed") -> RemoteTaskEventAction.Stop
             else -> return RemoteTaskEventAction.Ignore
         }
+        // The host can report a failure before the phone registers the task.
+        val turn = event.finishedTurnKey()
+        if (action != RemoteTaskEventAction.Refresh && turn != null && !recordEnd(task, turn)) return RemoteTaskEventAction.Ignore
+        val tracked = tasks[task] ?: return RemoteTaskEventAction.Ignore
         if (action != RemoteTaskEventAction.Refresh) {
-            val tracked = tasks.getValue(task)
-            val turn = event.finishedTurnKey()
-            if (turn != null && !tracked.finishedTurns.add(turn)) return RemoteTaskEventAction.Ignore
-            if (advanceQueue(tracked)) return RemoteTaskEventAction.Refresh
+            if (tracked.queued > 0) {
+                // A history read in flight belongs to the old Task, even within the same session.
+                tasks[task] = Task(mode, sessionId, tracked.latestAssistant).apply {
+                    queued = tracked.queued - 1
+                    waitingForQueuedTurn = true
+                }
+                return RemoteTaskEventAction.Refresh
+            }
             tasks.remove(task)
         }
         return action
     }
 
-    private fun advanceQueue(task: Task): Boolean {
-        if (task.queued == 0) return false
-        task.queued--
-        task.waitingForQueuedTurn = true
-        task.startedAt = System.currentTimeMillis()
-        task.idleChecks = 0
-        task.receivedAssistant = false
-        task.observedRunning = false
+    private fun recordEnd(task: RemoteTaskKey, turn: String): Boolean {
+        if (!recentEnds.add(task to turn)) return false
+        if (recentEnds.size > 32) recentEnds.remove(recentEnds.first())
         return true
     }
 
@@ -73,10 +87,12 @@ internal class RemoteTaskTracker {
         sessionId: String,
         latestAssistantMessageId: String?,
         generating: Boolean?,
+        terminalTurnId: String? = null,
     ): RemoteTaskEventAction {
         val task = RemoteTaskKey(mode, sessionId)
         val tracked = tasks[task] ?: return RemoteTaskEventAction.Ignore
-        val newAssistant = latestAssistantMessageId != null && latestAssistantMessageId != tracked.latestAssistant
+        val previousTurn = terminalTurnId != null && (task to terminalTurnId) in recentEnds
+        val newAssistant = !previousTurn && latestAssistantMessageId != null && latestAssistantMessageId != tracked.latestAssistant
         if (generating == true) {
             tracked.idleChecks = 0
             tracked.observedRunning = true
@@ -87,11 +103,13 @@ internal class RemoteTaskTracker {
             // The first idle page after the previous completion can already contain that turn's reply.
             if (!tracked.waitingForQueuedTurn) tracked.receivedAssistant = true
         }
-        // Idle history has no terminal turn ID. Only a terminal event may advance the queue.
+        // An idle page may still be from the preceding turn. Only live events advance the queue.
         if (generating == false) {
-            if ((tracked.queued > 0 || tracked.awaitingStart) && ++tracked.idleChecks < 12) {
-                return if (tracked.queued > 0) RemoteTaskEventAction.Refresh else RemoteTaskEventAction.Ignore
+            val refresh = previousTurn || tracked.queued > 0
+            if ((refresh || tracked.awaitingStart) && ++tracked.idleChecks < 12) {
+                return if (refresh) RemoteTaskEventAction.Refresh else RemoteTaskEventAction.Ignore
             }
+            if (terminalTurnId != null) recordEnd(task, terminalTurnId)
             tasks.remove(task)
             return RemoteTaskEventAction.Stop
         }

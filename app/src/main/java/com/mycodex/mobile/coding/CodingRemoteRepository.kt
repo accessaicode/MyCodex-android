@@ -48,7 +48,7 @@ interface CodingConversationRepository {
      * Where the conversation ends, as cheaply as possible (before a send records its position). The page's items are
      * not meant to be shown; [CodingMessagePageResult.tailMessageId] or a page reaching the end tells the position.
      */
-    suspend fun peekConversationEnd(sessionId: String): CodingMessagePageResult = loadMessagePage(sessionId)
+    suspend fun peekConversationEnd(sessionId: String, forRefresh: Boolean = false): CodingMessagePageResult = loadMessagePage(sessionId)
 
     /**
      * Sends a message. [operationId] is its at-most-once key on the host, taken from the draft's submission; without
@@ -605,22 +605,13 @@ class CodingRemoteRepository(
         return event.toMessagePage(capability, anchorMessageId)
     }
 
-    /**
-     * One message from the end: no capability probe (the last known answer is used) and a short timeout, so a send
-     * on a bad connection is not held up. Windows names the conversation's newest message on every page.
-     */
-    override suspend fun peekConversationEnd(sessionId: String): CodingMessagePageResult {
+    // A foreground check can wait for a slow host. A send should only wait briefly for its position.
+    override suspend fun peekConversationEnd(sessionId: String, forRefresh: Boolean): CodingMessagePageResult {
         if (sessionId.isBlank()) return CodingMessagePageResult(CodingLoadState.Error, errorCode = "invalid_input")
         val capability = capabilityState
-        val payload = JSONObject().put("sessionId", sessionId).put("limit", 1)
-        if (capability == RemoteHostCapabilityState.Supported) payload.put("pagingVersion", 1)
-        val event = gateway?.sendCommand(
-            RemoteCommandPayload(
-                commandType = command("messages.list"),
-                payload = payload,
-                timeoutMillis = PeekTimeoutMillis,
-                keepConnectionOnTimeout = true,
-            ),
+        val event = requestMessagePage(
+            sessionId, capability, 1, null, null, null,
+            timeoutMillis = if (forRefresh) PageTimeoutMillis else PeekTimeoutMillis,
         ) ?: return CodingMessagePageResult(CodingLoadState.Unavailable, capabilityState = capability)
         return event.toMessagePage(capability, anchorMessageId = null)
     }
@@ -676,6 +667,7 @@ class CodingRemoteRepository(
         beforeCursor: String?,
         afterCursor: String?,
         anchorMessageId: String?,
+        timeoutMillis: Long = PageTimeoutMillis,
     ): RemoteEventPayload? {
         val payload = JSONObject().put("sessionId", sessionId).put("limit", limit)
         if (capability == RemoteHostCapabilityState.Supported) {
@@ -688,7 +680,7 @@ class CodingRemoteRepository(
             RemoteCommandPayload(
                 commandType = command("messages.list"),
                 payload = payload,
-                timeoutMillis = 30_000L,
+                timeoutMillis = timeoutMillis,
                 keepConnectionOnTimeout = true,
             ),
         )
@@ -1049,6 +1041,7 @@ class CodingRemoteRepository(
                     CodingMessage(
                         id = id,
                         role = item.optionalString("role").orEmpty().toMessageRole(),
+                        noticeKind = item.optionalString("noticeKind"),
                         content = content,
                         contentTruncated = item.optBoolean("contentTruncated", false),
                         contentUtf8ByteCount = item.optLong("contentUtf8ByteCount", content.toByteArray(Charsets.UTF_8).size.toLong()),
@@ -1114,6 +1107,7 @@ class CodingRemoteRepository(
 private const val CapabilityRetryDelayMillis = 60_000L
 private const val CapabilityCacheMillis = 10 * 60_000L
 private const val PeekTimeoutMillis = 4_000L
+private const val PageTimeoutMillis = 30_000L
 private const val PaginationCapability = "conversation.messages.pagination.v1"
 private const val ContentChunksCapability = "conversation.message.contentChunks.v1"
 private val TransportErrorCodes = setOf(

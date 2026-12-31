@@ -2,10 +2,14 @@ package com.mycodex.mobile.coding
 
 import com.mycodex.mobile.relay.RemoteEventPayload
 import com.mycodex.mobile.relay.finishedTurnKey
+import com.mycodex.mobile.relay.nonBlankString
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -63,6 +67,8 @@ class CodingConversationController(
     private var historyRequestCount = 0L
     /** Counts conversation events; a tail learned before the latest event may be out of date. */
     private var conversationEventCount = 0L
+    private val endedTurns = linkedSetOf<String>()
+    private var displayedRevision: String? = null
     private var knownTail: CodingHistoryPosition? = null
     private var knownTailEventCount = -1L
     private var olderCursor: String? = null
@@ -72,6 +78,7 @@ class CodingConversationController(
     private var readerAtBottom: Boolean = true
 
     val state: StateFlow<CodingConversationState> = mutableState.asStateFlow()
+    internal val lastEndedTurnId: String? get() = endedTurns.lastOrNull()
 
     fun start() {
         if (started) {
@@ -89,20 +96,37 @@ class CodingConversationController(
                     claimedMessageIds.clear()
                     // A rewritten history has no comparable tail: neither new messages nor send positions carry over.
                     knownTail = null
+                    endedTurns.clear()
                     conversationEventCount += 1
                     mutableState.value = mutableState.value.copy(
                         hasOlder = false,
                         hasNewer = false,
                         tailConnected = true,
                         errorCode = "history_changed",
+                        turnNotice = null,
                     )
                     requestMessageRefresh()
                     return@collect
                 }
                 if (event.isCurrentConversationEvent()) {
+                    val current = mutableState.value
+                    val id = event.payload.nonBlankString("noticeId")
+                    val turnId = event.payload.nonBlankString("turnId")
+                    // Replayed failures must not end the next turn, even before the first failure is in history.
+                    if (id != null && current.messages.any { it.id == id }) return@collect
+                    val notice = event.nextNotice(current, id, turnId)
+                    if (turnId != null && turnId in endedTurns) {
+                        if (id != null && current.turnNotice?.id == id && current.turnNotice.kind == "failed") {
+                            mutableState.value = current.copy(turnNotice = notice)
+                        }
+                        if (current.tailConnected && !current.generating && !current.sending) requestTailRefresh()
+                        return@collect
+                    }
+                    mutableState.value = current.copy(turnNotice = notice)
                     conversationEventCount += 1
                     if (event.isCurrentGenerationFinishedEvent()) {
                         // Failures can be reported more than once for one turn, so turns are counted by their ID.
+                        if (turnId != null) recordEnd(turnId)
                         val turn = event.finishedTurnKey()
                         pendingUserMessages.filter { it.outcome != PendingSendOutcome.Uncertain }.forEach { pending ->
                             if (turn == null) pending.anonymousFinishedTurns += 1 else pending.finishedTurnKeys += turn
@@ -112,11 +136,7 @@ class CodingConversationController(
                             stopping = false,
                         )
                     }
-                    if (mutableState.value.tailConnected) {
-                        requestTailRefresh()
-                    } else {
-                        mutableState.value = mutableState.value.copy(hasNewMessagesAwayFromBottom = true)
-                    }
+                    refreshOrNotify()
                 }
             }
         }
@@ -180,6 +200,7 @@ class CodingConversationController(
                 current.messages
             },
             sending = true,
+            turnNotice = null,
             composerStatusText = null,
             errorCode = null,
         )
@@ -208,7 +229,8 @@ class CodingConversationController(
                 if (pending.text.isBlank() && pending in pendingUserMessages) scheduleAttachmentFallback(pending)
                 mutableState.value = mutableState.value.copy(
                     sending = false,
-                    generating = true,
+                    // A terminal event can arrive before the host acknowledges the send.
+                    generating = pending.queued || (pending.finishedTurnKeys.isEmpty() && pending.anonymousFinishedTurns == 0),
                     composerStatusText = if (pending.queued) "消息已排队" else null,
                     errorCode = null,
                 )
@@ -345,7 +367,46 @@ class CodingConversationController(
         // A reload follows reconnecting or returning to the app: events may have been missed, so the known end of
         // the conversation is out of date until a page requested now arrives.
         conversationEventCount += 1
-        requestMessageRefresh()
+        if (readerAtBottom && mutableState.value.tailConnected) requestTailRefresh() else requestMessageRefresh()
+    }
+
+    // A change event can precede the history write. Check one message without replacing a reader's page.
+    internal suspend fun checkForUpdates() {
+        val before = mutableState.value
+        if (!started || historyLock.isLocked || before.sending || before.stopping ||
+            (!before.tailConnected && before.hasNewMessagesAwayFromBottom)) return
+        val request = historyRequestCount
+        val tail = try {
+            repository.peekConversationEnd(sessionId, forRefresh = true)
+        } catch (_: CancellationException) {
+            // A shared read may have been cancelled by its other owner.
+            currentCoroutineContext().ensureActive()
+            return
+        }
+        val current = mutableState.value
+        if (!started || request != historyRequestCount || current.sending || current.stopping ||
+            tail.state != CodingLoadState.Loaded || !tail.tailConnected) return
+
+        val last = tail.items.lastOrNull()
+        val changed = when {
+            tail.historyRevision != null -> tail.historyRevision != displayedRevision
+            !current.tailConnected -> (tail.tailMessageId ?: last?.id) != knownTail?.afterMessageId
+            else -> {
+                val shown = current.messages.lastOrNull { !it.id.startsWith(LocalUserMessageIdPrefix) }
+                last?.id != shown?.id || last?.contentVersion != shown?.contentVersion || last?.content != shown?.content
+            }
+        }
+        if (changed || current.loadState != CodingLoadState.Loaded ||
+            (current.tailConnected && tail.generating != null && tail.generating != current.generating)) {
+            conversationEventCount += 1
+            refreshOrNotify()
+        }
+    }
+
+    private fun refreshOrNotify() {
+        val current = mutableState.value
+        if (current.tailConnected) requestTailRefresh()
+        else mutableState.value = current.copy(hasNewMessagesAwayFromBottom = true)
     }
 
     fun loadOlder(viewportAnchor: CodingPagingViewportAnchor? = null) = loadPage(
@@ -469,6 +530,11 @@ class CodingConversationController(
 
     private fun tailIsCurrent(): Boolean = knownTail != null && knownTailEventCount == conversationEventCount
 
+    private fun recordEnd(turnId: String) {
+        endedTurns.add(turnId)
+        if (endedTurns.size > 16) endedTurns.remove(endedTurns.first())
+    }
+
     /**
      * Asks the host where the conversation ends, briefly and without touching the visible messages. A send waits at
      * most [QuickTailMillis] for it; without an answer the message simply has no known position.
@@ -494,6 +560,7 @@ class CodingConversationController(
      * the end shows it. Returns that position, or null when the page says nothing about it.
      */
     private fun noteTail(result: CodingMessagePageResult, reachesTail: Boolean, eventCountAtRequest: Long): CodingHistoryPosition? {
+        if (reachesTail && eventCountAtRequest == conversationEventCount) result.terminalTurnId?.let(::recordEnd)
         val position = when {
             result.tailMessageId != null -> CodingHistoryPosition(result.tailMessageId)
             reachesTail -> CodingHistoryPosition(result.items.lastOrNull()?.id)
@@ -505,7 +572,8 @@ class CodingConversationController(
     }
 
     private suspend fun refreshMessages(followTail: Boolean = false) = historyLock.withLock {
-        mutableState.value = mutableState.value.copy(
+        val before = mutableState.value
+        mutableState.value = before.copy(
             loading = true,
             historyErrorText = null,
             errorCode = null,
@@ -530,13 +598,17 @@ class CodingConversationController(
                 val messages = if (result.tailConnected) appendPendingUserMessages(snapshot) else snapshot
                 val previous = mutableState.value
                 // The reader may have left the bottom while the page was on its way.
-                val follow = followTail && readerAtBottom
+                val follow = followTail && readerAtBottom && messages != before.messages
+                displayedRevision = result.historyRevision
                 mutableState.value = previous.copy(
                     loadState = CodingLoadState.Loaded,
                     messages = messages,
+                    turnNotice = previous.turnNotice?.takeUnless {
+                        it.coveredBy(messages, eventCountAtRequest == conversationEventCount && result.tailConnected && result.generating == false)
+                    },
                     loading = false,
-                    generating = result.generating ?: previous.generating,
-                    stopping = if (result.generating == false) false else previous.stopping,
+                    generating = result.generating?.takeIf { eventCountAtRequest == conversationEventCount } ?: previous.generating,
+                    stopping = previous.stopping && (eventCountAtRequest != conversationEventCount || result.generating != false),
                     errorCode = null,
                     hasOlder = result.hasOlder,
                     hasNewer = result.hasNewer,
@@ -647,7 +719,10 @@ class CodingConversationController(
         val updatesHead = direction != PageDirection.Newer
         val updatesTail = direction != PageDirection.Older
         if (updatesHead) olderCursor = result.olderCursor
-        if (updatesTail) newerCursor = result.newerCursor
+        if (updatesTail) {
+            newerCursor = result.newerCursor
+            displayedRevision = result.historyRevision
+        }
         noteTail(result, updatesTail && result.tailConnected, eventCountAtRequest)
         val previous = mutableState.value
         val viewportRestore = if (restoreBoundaryFocus && boundaryMessageId != null) {
@@ -670,10 +745,13 @@ class CodingConversationController(
             loadState = CodingLoadState.Loaded,
             // Unconfirmed local messages belong after the newest message, so they only show while the tail is loaded.
             messages = if (tailConnected) appendPendingUserMessages(merged) else merged,
+            turnNotice = previous.turnNotice?.takeUnless {
+                it.coveredBy(merged, eventCountAtRequest == conversationEventCount && updatesTail && result.tailConnected && result.generating == false)
+            },
             loading = false,
             loadingOlder = false,
             loadingNewer = false,
-            generating = result.generating ?: previous.generating,
+            generating = result.generating?.takeIf { eventCountAtRequest == conversationEventCount } ?: previous.generating,
             hasOlder = if (updatesHead) result.hasOlder else previous.hasOlder,
             hasNewer = if (updatesTail) result.hasNewer else previous.hasNewer,
             tailConnected = tailConnected,
@@ -861,6 +939,20 @@ class CodingConversationController(
         val InvalidatedCursorErrorCodes = setOf("history_changed", "invalid_cursor")
     }
 
+    private fun RemoteEventPayload.nextNotice(current: CodingConversationState, id: String?, turnId: String?): TurnNotice? {
+        if (payload.optBoolean("turnStarted") || eventType == repository.mode.event("message.completed")) return null
+        val kind = payload.optString("noticeKind")
+        val previous = current.turnNotice
+        val text = turnNoticeText(kind) ?: return if (
+            previous == null && !current.stopping && eventType == repository.mode.event("message.failed")
+        ) {
+            // Older hosts send the same event for a failure and a user interruption.
+            TurnNotice(null, turnId, "legacy", "本轮已停止或失败，请在电脑端查看详情。")
+        } else previous
+        if (kind == "failed" && id != null && previous?.id == id) return previous
+        return TurnNotice(id, turnId, kind, text).takeUnless { it.coveredBy(current.messages) }
+    }
+
     private fun RemoteEventPayload.isCurrentConversationEvent(): Boolean {
         val eventSessionId = payload.optString("sessionId")
         if (eventSessionId != sessionId) {
@@ -868,6 +960,7 @@ class CodingConversationController(
         }
 
         return eventType == repository.mode.event("session.updated") ||
+            eventType == repository.mode.event("goal.updated") ||
             eventType == repository.mode.event("message.completed") ||
             eventType == repository.mode.event("message.failed")
     }

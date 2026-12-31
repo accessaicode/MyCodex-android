@@ -3,6 +3,7 @@ package com.mycodex.mobile.coding
 import com.mycodex.mobile.relay.RemoteCommandGateway
 import com.mycodex.mobile.relay.RemoteCommandPayload
 import com.mycodex.mobile.relay.RemoteEventPayload
+import com.mycodex.mobile.relay.messageListSingleFlightKey
 import kotlinx.coroutines.test.runTest
 import org.json.JSONArray
 import org.json.JSONObject
@@ -103,6 +104,25 @@ class CodingRemoteRepositoryPagingTest {
         repository.peekConversationEnd("s")
         assertEquals(1, host.listCommands.last().payload.getInt("pagingVersion"))
         assertEquals(1, host.probeCount)
+    }
+
+    @Test
+    fun aSlowHistoryStillRefreshesWithoutExtendingThePreSendWait() = runTest {
+        val host = FakeHost(capabilities = listOf(Pagination))
+        host.messagesList = { messages("first") }
+        val repository = CodingRemoteRepository(host)
+        val controller = CodingConversationController("s", repository, this)
+        controller.start()
+        host.messagesList = { command ->
+            if (checkNotNull(command.timeoutMillis) < 6_000L) error("request_timeout") else messages("second")
+        }
+        controller.checkForUpdates()
+        assertEquals("second", controller.state.value.messages.last().id)
+        val check = host.listCommands[1]
+        assertEquals(1, check.payload.getInt("limit"))
+        assertEquals("request_timeout", repository.peekConversationEnd("s").errorCode)
+        assertTrue(check.messageListSingleFlightKey() != host.listCommands.last().messageListSingleFlightKey())
+        controller.stop()
     }
 
     @Test
