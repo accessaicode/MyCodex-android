@@ -22,15 +22,21 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.mycodex.mobile.NativeAccessibleActionRow
+import com.mycodex.mobile.requestComposeAccessibilityFocus
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
@@ -53,6 +59,10 @@ internal fun SessionActivitiesDialog(
     var error by remember(id) { mutableStateOf<String?>(null) }
     var retry by remember(id) { mutableStateOf(0) }
     var loadMore by remember(id) { mutableStateOf(false) }
+    // The computer no longer knows the cursor: the next read starts at the beginning again.
+    var startsOver by remember(id) { mutableStateOf(false) }
+    // The first row that "load more" brought, where TalkBack goes on reading.
+    var focusBlock by remember(id) { mutableStateOf<Int?>(null) }
     var reading by remember(id, connected, repository) { mutableStateOf(false) }
     var restoreId by remember { mutableStateOf<String?>(null) }
     val title = if (id == null) "活动列表" else "命令详情"
@@ -81,13 +91,24 @@ internal fun SessionActivitiesDialog(
                         currentCoroutineContext().ensureActive()
                         list = SessionActivities(result)
                     } else {
-                        val old = detail
-                        val result = repository.activityResponse(sessionId, id, old?.cursor, statusOnly = old?.more == true && !loadMore)
+                        val old = detail.takeUnless { startsOver }
+                        // "Load more" can be tapped while this read is on its way.
+                        val more = loadMore
+                        val result = repository.activityResponse(sessionId, id, old?.cursor, statusOnly = old?.more == true && !more)
                         currentCoroutineContext().ensureActive()
-                        detail = CommandActivity(result.getJSONObject("activity"), id, old, loadMore)
-                        loadMore = false
+                        val next = CommandActivity(result.getJSONObject("activity"), id, old, more)
+                        if (more) {
+                            val before = old?.readingBlocks().orEmpty()
+                            val blocks = next.readingBlocks()
+                            focusBlock = (blocks.indices.firstOrNull { it >= before.size || blocks[it] != before[it] }
+                                ?: blocks.lastIndex).takeIf { it >= 0 }
+                        }
+                        detail = next
+                        if (more || !next.more) loadMore = false
+                        startsOver = false
                     }
                     error = null
+                    if (loadMore) continue
                     if (detail?.row?.running == false) break
                 } catch (cancel: CancellationException) {
                     throw cancel
@@ -99,6 +120,7 @@ internal fun SessionActivitiesDialog(
                         "activity_busy" -> "正在读取活动，稍后自动重试。"
                         else -> insightsError(code)
                     }
+                    if (code == null || code == "invalid_response" || code == "invalid_cursor") startsOver = true
                     if (!isTransientActivityError(code)) {
                         loadMore = false
                         break
@@ -118,14 +140,20 @@ internal fun SessionActivitiesDialog(
                     TextButton(onClick = ::back) { Text("返回") }
                     Text(title,
                         Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
-                    TextButton(onClick = { retry++ }, enabled = connected && !reading) { Text("刷新") }
+                    // A read that is on its way already is the refresh.
+                    TextButton(onClick = { if (!reading) { error = null; retry++ } }, enabled = connected) { Text("刷新") }
                 }
-                if (!connected) Text("目标尚未连接，重新连接后自动刷新。")
-                else error?.let { Text(it) }
+                val status = when {
+                    !connected -> "目标尚未连接，重新连接后自动刷新。"
+                    error != null -> error
+                    id == null && list == null -> "正在读取活动…"
+                    id != null && detail == null -> "正在读取命令…"
+                    else -> null
+                }
+                if (status != null) Text(status, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                 if (id == null) {
                     LazyColumn(state = listState) {
                         val page = list
-                        if (page == null && error == null && connected) item { Text("正在读取活动…") }
                         if (page != null) {
                             if (page.historyUnavailable) item { Text("暂时无法读取历史活动。") }
                             if (page.limited) item { Text("仅显示最近 40 条活动。") }
@@ -144,17 +172,24 @@ internal fun SessionActivitiesDialog(
                 } else {
                     val data = detail
                     val blocks = remember(data?.chunks) { data?.readingBlocks().orEmpty() }
+                    val view = LocalView.current
+                    LaunchedEffect(focusBlock) {
+                        val block = focusBlock ?: return@LaunchedEffect
+                        withFrameNanos { }
+                        view.requestComposeAccessibilityFocus("activity_output_$block")
+                        focusBlock = null
+                    }
+                    // The keys keep a button that has the focus the same one when rows are added above it.
                     LazyColumn {
-                        if (data == null && error == null && connected) item { Text("正在读取命令…") }
                         if (data != null) {
-                            item { Text(data.row.progress) }
-                            if (data.directory.isNotEmpty()) item { Text("工作目录：" + data.directory) }
+                            item("progress") { Text(data.row.progress) }
+                            if (data.directory.isNotEmpty()) item("directory") { Text("工作目录：" + data.directory) }
                             if (data.command.isNotEmpty()) {
-                                item { Text(data.command) }
-                                item { TextButton(onClick = { copy(data.command) }) { Text("复制命令") } }
+                                item("command") { Text(data.command) }
+                                item("copyCommand") { TextButton(onClick = { copy(data.command) }) { Text("复制命令") } }
                             }
-                            item { Text("执行结果", Modifier.semantics { heading() }) }
-                            if (data.chunks.isEmpty()) item {
+                            item("output") { Text("执行结果", Modifier.semantics { heading() }) }
+                            if (data.chunks.isEmpty()) item("empty") {
                                 Text(when {
                                     data.truncated -> "输出过长，未能显示完整的一行。"
                                     data.row.running -> "等待输出"
@@ -162,17 +197,17 @@ internal fun SessionActivitiesDialog(
                                     else -> "电脑未提供这条命令的输出"
                                 })
                             } else {
-                                item { TextButton(onClick = { copy(data.chunks.joinToString("")) }) {
+                                item("copyOutput") { TextButton(onClick = { copy(data.chunks.joinToString("")) }) {
                                     Text(if (data.more || data.row.running || data.truncated) "复制已加载的结果" else "复制结果")
                                 } }
-                                items(blocks.size) { Text(blocks[it]) }
+                                items(blocks.size, key = { "output.$it" }) { Text(blocks[it], Modifier.testTag("activity_output_$it")) }
                             }
-                            if (data.more) item {
-                                TextButton(enabled = connected && !reading && !loadMore, onClick = { loadMore = true; retry++ }) {
+                            if (data.more) item("more") {
+                                TextButton(enabled = connected && !loadMore, onClick = { loadMore = true; if (!reading) retry++ }) {
                                     Text(if (loadMore) "正在加载" else "加载更多输出")
                                 }
                             }
-                            if (data.truncated && !data.more && data.chunks.isNotEmpty()) item { Text("输出过长，仅显示开头部分。") }
+                            if (data.truncated && !data.more && data.chunks.isNotEmpty()) item("truncated") { Text("输出过长，仅显示开头部分。") }
                         }
                     }
                 }

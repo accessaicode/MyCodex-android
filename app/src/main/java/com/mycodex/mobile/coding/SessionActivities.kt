@@ -70,10 +70,11 @@ internal class CommandActivity(json: JSONObject, id: String, previous: CommandAc
         for (chunk in chunks) {
             val text = if (tail.length >= 8192) {
                 add(tail)
-                chunk.removePrefix("\n")
+                if (chunk.startsWith("\r\n")) chunk.substring(2) else chunk.removePrefix("\n")
             } else tail + chunk
             val end = text.lastIndexOf('\n')
-            if (end >= 0) add(text.substring(0, end))
+            // A line end that arrives alone is no row of its own.
+            if (end >= 0) text.substring(0, end).removeSuffix("\r").takeIf { it.isNotEmpty() }?.let(::add)
             tail = text.substring(end + 1)
         }
         if (tail.isNotEmpty()) add(tail)

@@ -27,6 +27,50 @@ class SessionActivitiesTest {
         assertEquals("第二行", ReadableMarkdown.display("|---".repeat(4000) + "|\n第二行", true, true))
     }
 
+    @Test fun readableReplyKeepsEveryWord() {
+        fun shown(source: String) = ReadableMarkdown.display(source, true, true)
+        // Marks that are part of the text.
+        for (text in listOf(
+            "2**10 = 1024，2**20 = 1048576",
+            "f(**kwargs) 改成 g(**kwargs)",
+            "src/**/*.ts、**/*.js 和 lib/**/*.js",
+            "*.swift、*.m，/tmp/*/a 和 /var/*/b",
+            "__dirname、__filename，__init__.py 在 __pycache__/",
+            "价格 ~~100~~ 80 元",
+            "2*3*4，a * b，snake_case_name",
+            "(x1-x2)**2 + (y1-y2)**2",
+            "(a+b)**2 = a**2 + 2ab",
+            "f(**opts) 和 {**a, 'x': 1}",
+            "长*宽*高，变量_名_称",
+        )) assertEquals(text, shown(text))
+        // The first cell of a row is no heading, quote or list.
+        assertEquals("# ， 耗时\n> 100 ms ， 慢\n- ， 无", shown("| # | 耗时 |\n|:-:|-:|\n| > 100 ms | 慢 |\n| - | 无 |"))
+        assertEquals("**kwargs 和 见 src/**/*.ts：重要，文档，a`b",
+            shown("- **`**kwargs`** 和 **见 `src/**/*.ts`**：***重要***，**[文档](https://example.org)**，``a`b``"))
+        assertEquals("注意：用 iOS必须，Boldtext，使用 2**10 计算",
+            shown("**注意：**用 iOS**必须**，**Bold**text，**使用 `2**10` 计算**"))
+        assertEquals("2026 年 改了3个文件，1. 标题", shown("**2026 年** 改了**3**个文件，**1. 标题**"))
+        assertEquals("名称\na|b ， c|d", shown("| 名称 |\n|---|\n| a\\|b | `c\\|d` |"))
+        assertEquals("运行：\nnpm install\n然后重启", shown("运行：\n```npm install```\n然后重启"))
+    }
+
+    @Test fun readingBlocksSplitWindowsLines() {
+        var page: CommandActivity? = null
+        fun rows(vararg parts: String): List<String> {
+            page = null
+            parts.forEachIndexed { index, part ->
+                page = CommandActivity(command().put("output", part).put("cursor", "c$index"), "cmd", page)
+            }
+            return page!!.readingBlocks()
+        }
+        assertEquals(listOf("一", "二"), rows("一\r\n", "二"))
+        assertEquals(listOf("一", "二"), rows("一\r", "\n二"))
+        assertEquals(listOf("一", "二"), rows("一\r\n", "\r\n", "二\r\n"))
+        val part = "x".repeat(4096)
+        assertEquals(listOf(part + part, "下一行"), rows(part, part, "\r\n下一行"))
+        assertEquals(listOf(part + part, "下一行"), rows(part, part, "\n下一行"))
+    }
+
     private fun command(id: String = "cmd") = JSONObject().put("id", id).put("kind", "command")
         .put("label", "build").put("status", "running").put("elapsedMs", 500L)
         .put("command", "build").put("directory", "/project").put("outputAvailable", true)
