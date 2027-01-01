@@ -75,6 +75,7 @@ class CodingRemoteRepository(
     private val capabilityLock = Mutex()
     @Volatile private var capabilityState = RemoteHostCapabilityState.Unknown
     @Volatile private var contentChunksSupported = false
+    private var activitiesSupported = false
     private var capabilityCheckedAtMillis = 0L
     private var capabilityRetryAtMillis = 0L
     /** Index into [MessagePageLimits] that last fitted for each session, so later pages skip sizes that were too large. */
@@ -730,6 +731,7 @@ class CodingRemoteRepository(
             event.errorCode == "unsupported_command" -> {
                 capabilityState = RemoteHostCapabilityState.Legacy
                 contentChunksSupported = false
+                activitiesSupported = false
             }
             event.errorCode != null || event.eventType != "host.capabilities.result" || capabilities == null -> {
                 capabilityRetryAtMillis = now + CapabilityRetryDelayMillis
@@ -739,11 +741,28 @@ class CodingRemoteRepository(
                 // A computer that lists its capabilities without paging serves the whole history in one response.
                 capabilityState = if (PaginationCapability in capabilities) RemoteHostCapabilityState.Supported else RemoteHostCapabilityState.Legacy
                 contentChunksSupported = ContentChunksCapability in capabilities
+                activitiesSupported = "conversation.activities.v1" in capabilities
             }
         }
         capabilityCheckedAtMillis = now
         capabilityRetryAtMillis = 0L
         return capabilityState
+    }
+
+    internal suspend fun activityResponse(sessionId: String, id: String? = null, cursor: String? = null, statusOnly: Boolean = false): JSONObject {
+        capabilityLock.withLock {
+            if (resolveCapabilityLocked() == RemoteHostCapabilityState.Unknown) throw ActivityError("unavailable")
+            if (!activitiesSupported) throw ActivityError("unsupported_command")
+        }
+        val type = command(if (id == null) "session.activities.list" else "session.activity.read")
+        val request = JSONObject().put("sessionId", sessionId).put("activityId", id).put("cursor", cursor)
+        if (statusOnly) request.put("statusOnly", true)
+        val event = gateway?.sendCommand(RemoteCommandPayload(
+            commandType = type, payload = request, timeoutMillis = 30_000L, keepConnectionOnTimeout = true,
+        )) ?: throw ActivityError("unavailable")
+        event.errorCode?.let { throw ActivityError(it) }
+        require(event.eventType == "$type.result" && event.payload.opt("sessionId") == sessionId)
+        return event.payload
     }
 
     private fun invalidateCapability() {
@@ -1110,6 +1129,9 @@ private const val PeekTimeoutMillis = 4_000L
 private const val PageTimeoutMillis = 30_000L
 private const val PaginationCapability = "conversation.messages.pagination.v1"
 private const val ContentChunksCapability = "conversation.message.contentChunks.v1"
+internal fun isTransientActivityError(code: String?) =
+    code in TransportErrorCodes || code == "activity_busy" || code == "unavailable" || code == "request_timeout"
+
 private val TransportErrorCodes = setOf(
     "connection_unavailable", "connection_failed", "connection_closed", "connection_timeout",
     "connection_setup_failed", "network_error", "send_failed", "secure_send_failed", "duplicate_request",

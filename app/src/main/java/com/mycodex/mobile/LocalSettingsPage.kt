@@ -92,6 +92,7 @@ internal fun LocalSettingsPage(
     var failureGeneration by rememberSaveable { mutableIntStateOf(0) }
     val composerPreferences = (context.applicationContext as MyCodexApplication).composerPreferences
     val enterSends by composerPreferences.enterSends.collectAsState()
+    val simplifyMarkdown by composerPreferences.simplifyMarkdown.collectAsState()
 
     fun updateSoundSetting(cue: NotificationSoundCue, enabled: Boolean) {
         if (onNotificationSoundSettingChanged(cue, enabled)) {
@@ -130,6 +131,19 @@ internal fun LocalSettingsPage(
                         }
                     },
                 )
+            }
+            item { AppSettingsHeading("消息") }
+            item {
+                AppSettingsGroup {
+                    AppSwitchRow("简化 Markdown 格式", simplifyMarkdown, "local_simplify_markdown") { enabled ->
+                        if (composerPreferences.setSimplifyMarkdown(enabled)) {
+                            errorText = null
+                        } else {
+                            failureGeneration++
+                            errorText = "无法保存消息设置，请重试。"
+                        }
+                    }
+                }
             }
             item { AppSettingsHeading("输入") }
             item {

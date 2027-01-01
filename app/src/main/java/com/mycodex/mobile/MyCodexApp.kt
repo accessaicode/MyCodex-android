@@ -119,6 +119,7 @@ import com.mycodex.mobile.coding.RemoteToolInputController
 import com.mycodex.mobile.coding.RemoteToolInputDialog
 import com.mycodex.mobile.coding.RemoteToolInputUiState
 import com.mycodex.mobile.coding.ThreadOperationErrorDialog
+import com.mycodex.mobile.coding.SessionActivitiesDialog
 import com.mycodex.mobile.coding.copyAllMessagesText
 import com.mycodex.mobile.coding.remoteWriteErrorText
 import com.mycodex.mobile.coding.threadOperationFailureText
@@ -290,6 +291,18 @@ internal fun MyCodexApp(
     val canOperate = deviceUiState.connected && !selectionState.switching && currentDevice != null &&
         selectionState.currentHostId == currentDevice.hostId &&
         navigation.boundHostId == currentDevice.hostId && navigation.boundAccountId == account
+    val activitySession = when (activeScreen) {
+        AppScreen.CodingChat.name -> codingSessionId
+        AppScreen.OfficeChat.name -> officeSessionId
+        else -> null
+    }
+    var showActivities by remember(account, currentDevice?.hostId, currentDevice?.id, activeScreen, activitySession) { mutableStateOf(false) }
+    if (showActivities && activitySession != null) {
+        SessionActivitiesDialog(
+            if (activeScreen == AppScreen.CodingChat.name) codingRepository else officeRepository,
+            activitySession, canOperate,
+        ) { showActivities = false }
+    }
     LaunchedEffect(remoteScope) {
         codingThreadOperationInProgress = false
         officeOperationInProgress = false
@@ -1670,6 +1683,14 @@ internal fun MyCodexApp(
                                     onDismissRequest = { codingChatMenuExpanded = false },
                                 ) {
                                     DropdownMenuItem(
+                                        text = { Text("活动列表") },
+                                        enabled = canOperate,
+                                        onClick = {
+                                            codingChatMenuExpanded = false
+                                            showActivities = true
+                                        },
+                                    )
+                                    DropdownMenuItem(
                                         text = { Text("模型与权限") },
                                         enabled = canOperate,
                                         onClick = {
@@ -1737,6 +1758,14 @@ internal fun MyCodexApp(
                                     expanded = officeChatMenuExpanded,
                                     onDismissRequest = { officeChatMenuExpanded = false },
                                 ) {
+                                    DropdownMenuItem(
+                                        text = { Text("活动列表") },
+                                        enabled = canOperate,
+                                        onClick = {
+                                            officeChatMenuExpanded = false
+                                            showActivities = true
+                                        },
+                                    )
                                     DropdownMenuItem(
                                         text = { Text("模型与权限") },
                                         enabled = canOperate,

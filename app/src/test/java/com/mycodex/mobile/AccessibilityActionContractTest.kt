@@ -175,7 +175,9 @@ class AccessibilityActionContractTest {
     fun codingMessageRowsExposeFullAccessibilityTextAndVisualExpansion() {
         val source = readProjectFile("src/main/java/com/mycodex/mobile/coding/CodingScreens.kt")
 
-        assertTrue(source.contains("val accessibleText = message.accessibilityText()"))
+        assertTrue(source.contains("val accessibleText = visible.accessibilityText()"))
+        assertTrue(source.contains("body = visible.content"))
+        assertTrue(source.contains("message, supportsThreadOperations, canOperate, onCopyMessage"))
         assertFalse(source.contains("message.content.take(120)"))
         assertTrue(source.contains("val collapsible = message.isCollapsible()"))
         // The reader's own choice wins over how a message opens.

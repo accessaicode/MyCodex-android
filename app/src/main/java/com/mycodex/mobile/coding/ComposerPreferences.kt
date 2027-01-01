@@ -9,6 +9,15 @@ internal class ComposerPreferences(context: Context) {
     private val mutableEnterSends = MutableStateFlow(preferences.getBoolean("enter_sends", true))
     val enterSends = mutableEnterSends.asStateFlow()
 
+    private val mutableSimplifyMarkdown = MutableStateFlow(preferences.getBoolean("simplify_markdown", true))
+    val simplifyMarkdown = mutableSimplifyMarkdown.asStateFlow()
+
+    fun setSimplifyMarkdown(enabled: Boolean): Boolean {
+        if (!preferences.edit().putBoolean("simplify_markdown", enabled).commit()) return false
+        mutableSimplifyMarkdown.value = enabled
+        return true
+    }
+
     fun setEnterSends(enabled: Boolean): Boolean {
         if (!preferences.edit().putBoolean("enter_sends", enabled).commit()) return false
         mutableEnterSends.value = enabled

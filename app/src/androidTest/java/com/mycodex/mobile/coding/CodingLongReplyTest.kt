@@ -12,6 +12,8 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -22,7 +24,10 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.test.platform.app.InstrumentationRegistry
+import com.mycodex.mobile.LocalSettingsPage
 import com.mycodex.mobile.NativeControlsTestActivity
+import com.mycodex.mobile.notifications.NotificationSoundSettings
+import com.mycodex.mobile.ui.theme.ThemeMode
 import com.mycodex.mobile.relay.RemoteCommandGateway
 import com.mycodex.mobile.relay.RemoteCommandPayload
 import com.mycodex.mobile.relay.RemoteEventPayload
@@ -61,6 +66,44 @@ class CodingLongReplyTest {
             return RemoteEventPayload(command.requestId, null, "coding.messages.list.result",
                 JSONObject().put("messages", page).put("tailConnected", true).put("generating", false))
         }
+    }
+
+    @Test fun localMarkdownSwitchPersistsBothChoices() {
+        val prefs = (compose.activity.application as com.mycodex.mobile.MyCodexApplication).composerPreferences
+        val original = prefs.simplifyMarkdown.value
+        try {
+            prefs.setSimplifyMarkdown(true)
+            compose.setContent {
+                LocalSettingsPage(ThemeMode.System, null, {}, { true }, NotificationSoundSettings(), { _, _ -> true }, PaddingValues())
+            }
+            val toggle = compose.onNodeWithTag("local_simplify_markdown")
+            toggle.assertIsOn().performClick()
+            toggle.assertIsOff()
+            assertTrue(!ComposerPreferences(compose.activity).simplifyMarkdown.value)
+            toggle.performClick().assertIsOn()
+            assertTrue(ComposerPreferences(compose.activity).simplifyMarkdown.value)
+        } finally { prefs.setSimplifyMarkdown(original) }
+    }
+
+    @Test fun markdownSwitchChangesVisibleAndAccessibleTextWithoutReopeningChat() {
+        val prefs = (compose.activity.application as com.mycodex.mobile.MyCodexApplication).composerPreferences
+        val original = prefs.simplifyMarkdown.value
+        val raw = "# **你好**"
+        replies["first"] = raw
+        try {
+            assertTrue(prefs.setSimplifyMarkdown(true))
+            open()
+            compose.runOnIdle {
+                assertEquals("你好", body("first").text.toString())
+                assertTrue(row("first").contentDescription.endsWith("你好"))
+                assertTrue(prefs.setSimplifyMarkdown(false))
+            }
+            compose.runOnIdle {
+                assertEquals(raw, body("first").text.toString())
+                assertTrue(row("first").contentDescription.endsWith(raw))
+                assertTrue(!ComposerPreferences(compose.activity).simplifyMarkdown.value)
+            }
+        } finally { prefs.setSimplifyMarkdown(original) }
     }
 
     @Test fun anOpenConversationCatchesUpWhenTheReplyArrivesWithoutAnotherEvent() {

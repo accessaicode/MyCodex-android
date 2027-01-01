@@ -1262,8 +1262,9 @@ fun CodingMessageListPage(
         controller.forgetUncertainSendsExcept(setOfNotNull(draft.submission?.operationId))
     }
     var controllerStarted by remember(controller) { mutableStateOf(false) }
-    val enterSends by (context.applicationContext as com.mycodex.mobile.MyCodexApplication)
-        .composerPreferences.enterSends.collectAsState()
+    val preferences = (context.applicationContext as com.mycodex.mobile.MyCodexApplication).composerPreferences
+    val enterSends by preferences.enterSends.collectAsState()
+    val simplifyMarkdown by preferences.simplifyMarkdown.collectAsState()
     val state by controller.state.collectAsState()
     var completeMessage by remember(sessionId) { mutableStateOf<CodingMessage?>(null) }
     var returnFocusMessageId by remember(sessionId) { mutableStateOf<String?>(null) }
@@ -1531,6 +1532,7 @@ fun CodingMessageListPage(
     ) {
         CodingMessageList(
             state = state,
+            simplifyMarkdown = simplifyMarkdown,
             listState = listState,
             actionsEnabled = !operationInProgress,
             supportsThreadOperations = mode.supportsThreadOperations && canOperate,
@@ -2059,6 +2061,7 @@ private fun SettingsChoiceRow(
 @Composable
 private fun CodingMessageList(
     state: CodingConversationState,
+    simplifyMarkdown: Boolean,
     listState: LazyListState,
     actionsEnabled: Boolean,
     supportsThreadOperations: Boolean,
@@ -2132,6 +2135,7 @@ private fun CodingMessageList(
         items(state.messages, key = { it.id }) { message ->
             CodingMessageActionRow(
                 message = message,
+                simplifyMarkdown = simplifyMarkdown,
                 actionsEnabled = actionsEnabled,
                 supportsThreadOperations = supportsThreadOperations,
                 canOperate = canOperate,
@@ -2173,6 +2177,7 @@ private fun CodingMessageList(
 @Composable
 private fun CodingMessageActionRow(
     message: CodingMessage,
+    simplifyMarkdown: Boolean,
     actionsEnabled: Boolean,
     canOperate: Boolean,
     supportsThreadOperations: Boolean,
@@ -2186,8 +2191,12 @@ private fun CodingMessageActionRow(
     restoreFocusGeneration: Long,
     onFocusRestored: () -> Unit,
 ) {
+    val visible = remember(message, simplifyMarkdown) {
+        val body = ReadableMarkdown.display(message.content, message.role == CodingMessageRole.Assistant, simplifyMarkdown)
+        if (body == message.content) message else message.copy(content = body)
+    }
     val collapsible = message.isCollapsible()
-    val accessibleText = message.accessibilityText()
+    val accessibleText = visible.accessibilityText()
     // A truncated message says so on the bubble; its accessible text already says it.
     val expansionLabel = listOfNotNull(
         TruncatedMessageNoticeText.takeIf { message.contentTruncated },
@@ -2224,7 +2233,7 @@ private fun CodingMessageActionRow(
     ) {
         NativeAccessibleActionRow(
             title = message.role.displayName(),
-            body = message.content,
+            body = visible.content,
             testTag = "coding_message_${message.id}",
             restoreFocus = restoreFocus,
             restoreFocusGeneration = restoreFocusGeneration,
