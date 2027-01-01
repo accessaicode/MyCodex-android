@@ -15,6 +15,8 @@ internal class RemoteTaskTracker {
         var queued = 0
         var waitingForQueuedTurn = false
         var idleChecks = 0
+        /** History reads started since the last one that succeeded. */
+        var unansweredReads = 0
         var receivedAssistant = false
         var observedRunning = false
         val awaitingStart get() = !observedRunning && !receivedAssistant
@@ -58,9 +60,12 @@ internal class RemoteTaskTracker {
             task.mode.event("message.failed") -> RemoteTaskEventAction.Stop
             else -> return RemoteTaskEventAction.Ignore
         }
-        // The host can report a failure before the phone registers the task.
+        // The host can report a failure before the phone registers the task. An end that is already known decides
+        // nothing; the history tells whether the tracked turn is over.
         val turn = event.finishedTurnKey()
-        if (action != RemoteTaskEventAction.Refresh && turn != null && !recordEnd(task, turn)) return RemoteTaskEventAction.Ignore
+        if (action != RemoteTaskEventAction.Refresh && turn != null && !recordEnd(task, turn)) {
+            return if (task in tasks) RemoteTaskEventAction.Refresh else RemoteTaskEventAction.Ignore
+        }
         val tracked = tasks[task] ?: return RemoteTaskEventAction.Ignore
         if (action != RemoteTaskEventAction.Refresh) {
             if (tracked.queued > 0) {

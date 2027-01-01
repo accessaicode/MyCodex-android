@@ -161,7 +161,7 @@ class RemoteTaskTrackerTest {
         assertNotSame("The previous task's in-flight page must no longer match", task, next)
         assertEquals(0, next.queued)
         tracker.handleSnapshot(mode, "session_a", "reply", true)
-        assertEquals(RemoteTaskEventAction.Ignore, tracker.handle(failure.copy(operationId = null,
+        assertEquals(RemoteTaskEventAction.Refresh, tracker.handle(failure.copy(operationId = null,
             payload = JSONObject().put("sessionId", "session_a").put("turnId", "a"))))
         assertTrue(tracker.hasTasks)
         assertEquals(RemoteTaskEventAction.Completed, tracker.handle(completedEvent().copy(operationId = "b")))
@@ -177,8 +177,10 @@ class RemoteTaskTrackerTest {
         val early = failure.copy(operationId = "early")
         assertEquals(RemoteTaskEventAction.Ignore, tracker.handle(early))
         tracker.add(CodingRemoteMode.Coding, "session_a", null)
-        assertEquals(RemoteTaskEventAction.Ignore, tracker.handle(early))
-        assertEquals(RemoteTaskEventAction.Ignore, tracker.handle(failure))
+        // A known end stops nothing, but the history is read again in case the tracked turn is over.
+        assertEquals(RemoteTaskEventAction.Refresh, tracker.handle(early))
+        assertEquals(RemoteTaskEventAction.Refresh, tracker.handle(failure))
+        assertTrue(tracker.hasTasks)
         tracker.handleSnapshot(CodingRemoteMode.Coding, "session_a", "late reply", false, "a")
         assertTrue(tracker.hasTasks)
         tracker.handleSnapshot(CodingRemoteMode.Coding, "session_a", "late reply", true)
@@ -214,10 +216,29 @@ class RemoteTaskTrackerTest {
             tracker.add(mode, "session_a", reply.id)
             val event = completedEvent().copy(eventType = if (failure in items) "coding.message.failed" else "coding.message.completed")
             event.payload.put("turnId", "a")
-            assertEquals(RemoteTaskEventAction.Ignore, tracker.handle(event))
+            assertEquals(RemoteTaskEventAction.Refresh, tracker.handle(event))
             assertTrue(tracker.hasTasks)
             assertEquals(RemoteTaskEventAction.Completed, tracker.handle(completedEvent().copy(operationId = "b")))
         }
+    }
+
+    @Test fun queuedMessagesKeepTheTaskThroughIdleHistoryUntilEachTurnEnded() {
+        val tracker = RemoteTaskTracker()
+        val mode = CodingRemoteMode.Coding
+        tracker.add(mode, "session_a", "old")
+        tracker.handleSnapshot(mode, "session_a", "old", true)
+        tracker.task(mode, "session_a")!!.queued += 2
+        repeat(3) { assertEquals(RemoteTaskEventAction.Refresh, tracker.handleSnapshot(mode, "session_a", "first", false)) }
+        assertEquals(RemoteTaskEventAction.Refresh, tracker.handle(completedEvent().copy(operationId = "a")))
+        assertEquals(1, tracker.task(mode, "session_a")!!.queued)
+        assertEquals(RemoteTaskEventAction.Refresh, tracker.handle(completedEvent().copy(operationId = "b")))
+        assertEquals(RemoteTaskEventAction.Completed, tracker.handle(completedEvent().copy(operationId = "c")))
+        assertFalse(tracker.hasTasks)
+    }
+
+    @Test fun aComputerThatStaysAwayIsAskedLessOften() {
+        assertEquals(listOf(5_000L, 5_000L, 10_000L, 20_000L, 40_000L, 60_000L, 60_000L), (0..6).map(::reconnectDelayMillis))
+        assertEquals(60_000L, reconnectDelayMillis(Int.MAX_VALUE))
     }
 
     @Test fun uncertainSendDoesNotMonitorIdleHistoryForever() {

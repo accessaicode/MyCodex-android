@@ -11,6 +11,7 @@ import android.media.AudioManager
 import android.media.ToneGenerator
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import com.mycodex.mobile.MainActivity
 import com.mycodex.mobile.MyCodexApplication
@@ -111,7 +112,11 @@ class RemoteTaskForegroundService : Service() {
                 if (tracker.task(taskMode, sessionId) == null) {
                     tracker.add(taskMode, sessionId, intent.getStringExtra(EXTRA_ASSISTANT_MESSAGE_ID),
                         intent.getStringExtra(EXTRA_LAST_ENDED_TURN_ID))
-                    tracker.task(taskMode, sessionId)?.let(pendingChecks::add)
+                    tracker.task(taskMode, sessionId)?.let {
+                        // The service had lost this task, so the update that came before this start found nothing to count.
+                        if (intent.getBooleanExtra(EXTRA_QUEUED, false)) it.queued++
+                        pendingChecks.add(it)
+                    }
                     wake.trySend(Unit)
                 }
                 MobileDiagnostics.info("RemoteTask", "monitoring_started mode=${taskMode.name}")
@@ -175,18 +180,22 @@ class RemoteTaskForegroundService : Service() {
         }
         reconnectJob = serviceScope.launch {
             var lastEpoch = manager.connectionEpoch
+            var failures = 0
+            var connectedSince = 0L
+            var lastConnected = SystemClock.uptimeMillis()
             while (isActive && tracker.hasTasks && isCurrentSelection()) {
                 wake.tryReceive()
-                tracker.activeTasks().filter { it.awaitingStart && System.currentTimeMillis() - it.startedAt > 120000 }
-                    .forEach { tracker.remove(it.mode, it.sessionId) }
                 if (!tracker.hasTasks || !notices.permitted(manager.currentBinding)) {
                     stopMonitoring()
                     return@launch
                 }
                 if (manager.connectForForegroundEvents()) {
+                    failures = 0
+                    lastConnected = SystemClock.uptimeMillis()
                     val epoch = manager.connectionEpoch
                     if (epoch != null && epoch != lastEpoch) {
                         lastEpoch = epoch
+                        connectedSince = System.currentTimeMillis()
                         notices.updateConnection(restart = true)
                         pendingChecks.clear()
                         pendingChecks.addAll(tracker.activeTasks())
@@ -201,8 +210,26 @@ class RemoteTaskForegroundService : Service() {
                             pendingChecks.add(task)
                         }
                     }
+                    // Only time with a connection counts, and a failed read says nothing: a task sent just before
+                    // the connection was lost may be running there.
+                    val neverStarted = tracker.activeTasks().filter {
+                        it.awaitingStart && System.currentTimeMillis() - maxOf(it.startedAt, connectedSince) > 120000 &&
+                            (it.unansweredReads == 0 || it.unansweredReads >= 12)
+                    }
+                    neverStarted.forEach { tracker.remove(it.mode, it.sessionId) }
+                    if (neverStarted.isNotEmpty() && !tracker.hasTasks) {
+                        stopMonitoring()
+                        return@launch
+                    }
+                } else {
+                    failures++
+                    if (SystemClock.uptimeMillis() - lastConnected > MAX_OFFLINE_MILLIS) {
+                        MobileDiagnostics.info("RemoteTask", "monitoring_gave_up_offline")
+                        stopMonitoring()
+                        return@launch
+                    }
                 }
-                withTimeoutOrNull(RECONNECT_INTERVAL_MILLIS) { wake.receive() }
+                withTimeoutOrNull(reconnectDelayMillis(failures)) { wake.receive() }
             }
         }
     }
@@ -226,10 +253,12 @@ class RemoteTaskForegroundService : Service() {
 
     private suspend fun refreshTask(manager: RelayDeviceConnectionManager, task: RemoteTaskTracker.Task): Boolean {
         if (tracker.task(task.mode, task.sessionId) !== task) return true
+        task.unansweredReads++
         val epoch = manager.connectionEpoch ?: return false
         val result = CodingRemoteRepository(manager, mode = task.mode).loadMessagePage(task.sessionId)
         if (!isCurrentSelection() || connection !== manager || tracker.task(task.mode, task.sessionId) !== task) return true
         if (manager.connectionEpoch != epoch || result.state != CodingLoadState.Loaded) return false
+        task.unansweredReads = 0
         val action = tracker.handleSnapshot(task.mode, task.sessionId, result.latestAssistantMessageId, result.generating, result.terminalTurnId)
         if (!tracker.hasTasks) stopMonitoring(afterTask = true)
         return action != RemoteTaskEventAction.Refresh && !task.awaitingStart
@@ -330,7 +359,8 @@ class RemoteTaskForegroundService : Service() {
         private const val EXTRA_ASSISTANT_MESSAGE_ID = "assistant_message_id"
         private const val EXTRA_LAST_ENDED_TURN_ID = "last_ended_turn_id"
         private const val NOTIFICATION_ID = 1001
-        private const val RECONNECT_INTERVAL_MILLIS = 5_000L
+        /** A computer that stays away this long, not counting the phone's sleep, is not waited for any more. */
+        private const val MAX_OFFLINE_MILLIS = 6 * 60 * 60_000L
 
         fun start(
             context: Context,
@@ -340,6 +370,7 @@ class RemoteTaskForegroundService : Service() {
             hostId: String?,
             generation: Long,
             lastEndedTurnId: String? = null,
+            queued: Boolean = false,
         ) {
             val selection = (context.applicationContext as MyCodexApplication).deviceSelection
             try {
@@ -348,7 +379,8 @@ class RemoteTaskForegroundService : Service() {
                         context,
                         intent(context, ACTION_START, sessionId, mode, hostId, generation)
                             .putExtra(EXTRA_ASSISTANT_MESSAGE_ID, latestAssistantMessageId)
-                            .putExtra(EXTRA_LAST_ENDED_TURN_ID, lastEndedTurnId),
+                            .putExtra(EXTRA_LAST_ENDED_TURN_ID, lastEndedTurnId)
+                            .putExtra(EXTRA_QUEUED, queued),
                     )
                 }
             } catch (ex: IllegalStateException) {
@@ -378,6 +410,9 @@ class RemoteTaskForegroundService : Service() {
         }
     }
 }
+
+/** 5 seconds between checks; a computer that is asleep or switched off is asked less and less often, up to once a minute. */
+internal fun reconnectDelayMillis(failures: Int): Long = minOf(60_000L, 5_000L shl (failures - 1).coerceIn(0, 4))
 
 /**
  * Decides which connection changes make a sound: a connection lost while the app is not on screen, and its return.

@@ -7,8 +7,11 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -43,10 +46,12 @@ class CodingConversationControllerTest {
 
     @Test
     fun turnNoticesAreScopedSafeAndHandOffToHistory() = runTest {
-        val repo = FakeCodingConversationRepository(emptyList())
+        val repo = FakeCodingConversationRepository(emptyList()).apply { snapshotGenerating = true }
         val controller = CodingConversationController("session_a", repo, this)
         controller.start()
         advanceUntilIdle()
+        repo.snapshotGenerating = null
+        assertEquals(true, controller.state.value.generating)
         fun event(kind: String, id: String, session: String = "session_a", turn: String = "t") {
             val type = if (kind == "retrying") "coding.session.updated" else "coding.message.failed"
             repo.emit(RemoteEventPayload(null, null, type, JSONObject()
@@ -109,6 +114,202 @@ class CodingConversationControllerTest {
     }
 
     @Test
+    fun aRetryNoticeEndsWithTheRetryAndALegacyNoticeWithTheNextTurn() = runTest {
+        val repo = FakeCodingConversationRepository(emptyList())
+        val controller = CodingConversationController("session_a", repo, this)
+        controller.start()
+        advanceUntilIdle()
+        fun event(name: String, turn: String, kind: String? = null) = repo.emit(RemoteEventPayload(null, null, "coding.$name",
+            JSONObject().put("sessionId", "session_a").put("turnId", turn).put("noticeKind", kind)))
+        fun notice() = controller.state.value.turnNotice?.kind
+
+        event("session.updated", "a", "retrying")
+        event("session.updated", "other")
+        advanceUntilIdle()
+        assertEquals("retrying", notice())
+        event("session.updated", "a")
+        advanceUntilIdle()
+        assertEquals(null, notice())
+
+        // The turn ended without an answer while the phone was away.
+        event("session.updated", "a", "retrying")
+        advanceUntilIdle()
+        repo.snapshotGenerating = false
+        controller.reload()
+        advanceUntilIdle()
+        assertEquals(null, notice())
+
+        event("message.failed", "b")
+        advanceUntilIdle()
+        assertEquals("legacy", notice())
+        event("session.updated", "b")
+        advanceUntilIdle()
+        assertEquals("legacy", notice())
+        repo.snapshotGenerating = null
+        event("session.updated", "c")
+        advanceUntilIdle()
+        assertEquals(null, notice())
+
+        event("message.failed", "c")
+        advanceUntilIdle()
+        assertEquals("legacy", notice())
+        // An old host can still call the failed turn running for a moment.
+        repo.snapshotGenerating = true
+        repo.refreshedMessages = listOf(CodingMessage("q", CodingMessageRole.User, "问", null, turnId = "c"))
+        controller.reload()
+        advanceUntilIdle()
+        assertEquals("legacy", notice())
+        repo.refreshedMessages += CodingMessage("q2", CodingMessageRole.User, "再问", null, turnId = "d")
+        controller.reload()
+        advanceUntilIdle()
+        assertEquals(null, notice())
+        controller.stop()
+    }
+
+    @Test
+    fun stoppingKeepsAReaderAtTheEndThere() = runTest {
+        val repo = FakeCodingConversationRepository(emptyList()).apply { snapshotGenerating = true }
+        val controller = CodingConversationController("session_a", repo, this)
+        controller.start()
+        advanceUntilIdle()
+        val scrolls = controller.state.value.scrollToLatestGeneration
+        repo.snapshotGenerating = false
+        repo.refreshedMessages = listOf(CodingMessage("stopped", CodingMessageRole.System, "已中断", null))
+        controller.stopGeneration()
+        advanceUntilIdle()
+        assertEquals(repo.refreshedMessages, controller.state.value.messages)
+        assertEquals(false, controller.state.value.hasNewMessagesAwayFromBottom)
+        assertEquals(scrolls + 1, controller.state.value.scrollToLatestGeneration)
+        controller.stop()
+    }
+
+    @Test
+    fun theTurnThatEndsWhileSendingIsNotTheNewOne() = runTest {
+        for ((mode, running) in listOf("start" to true, "steer" to false)) {
+            val repo = FakeCodingConversationRepository(emptyList()).apply {
+                snapshotGenerating = true
+                nextSendResult = CodingSendResult(CodingSendState.Accepted, dispatchMode = mode)
+                sendGate = CompletableDeferred()
+            }
+            val controller = CodingConversationController("session_a", repo, this)
+            controller.start()
+            advanceUntilIdle()
+            repo.snapshotGenerating = null
+            controller.send("继续")
+            runCurrent()
+            repo.emit(RemoteEventPayload(null, null, "coding.message.completed",
+                JSONObject().put("sessionId", "session_a").put("turnId", "old")))
+            runCurrent()
+            repo.sendGate!!.complete(Unit)
+            advanceUntilIdle()
+            assertEquals(mode, running, controller.state.value.generating)
+            controller.stop()
+        }
+    }
+
+    @Test
+    fun theQueuedStatusLastsUntilTheLastQueuedMessageIsTakenUp() = runTest {
+        val repo = FakeCodingConversationRepository(emptyList()).apply {
+            snapshotGenerating = true
+            nextSendResult = CodingSendResult(CodingSendState.Accepted, dispatchMode = "queue")
+        }
+        val controller = CodingConversationController("session_a", repo, this)
+        controller.start()
+        advanceUntilIdle()
+        for (text in listOf("一", "二")) {
+            controller.send(text)
+            advanceUntilIdle()
+        }
+        for ((turn, status) in listOf("a" to "消息已排队", "b" to null)) {
+            repo.emit(RemoteEventPayload(null, null, "coding.message.completed",
+                JSONObject().put("sessionId", "session_a").put("turnId", turn)))
+            advanceUntilIdle()
+            assertEquals(status, controller.state.value.composerStatusText)
+        }
+        controller.stop()
+    }
+
+    @Test
+    fun theQueuedStatusEndsWhenItsEventsWereMissedOrCameEarly() = runTest {
+        val repo = FakeCodingConversationRepository(emptyList()).apply {
+            snapshotGenerating = true
+            nextSendResult = CodingSendResult(CodingSendState.Accepted, dispatchMode = "queue")
+        }
+        val controller = CodingConversationController("session_a", repo, this)
+        controller.start()
+        advanceUntilIdle()
+        fun status() = controller.state.value.composerStatusText
+        fun end(turn: String) = repo.emit(RemoteEventPayload(null, null, "coding.message.completed",
+            JSONObject().put("sessionId", "session_a").put("turnId", turn)))
+        suspend fun sendDuring(text: String, turn: String) {
+            repo.sendGate = CompletableDeferred()
+            controller.send(text)
+            runCurrent()
+            end(turn)
+            runCurrent()
+            repo.sendGate!!.complete(Unit)
+            advanceUntilIdle()
+            repo.sendGate = null
+        }
+
+        // Both turns ended while the phone was away.
+        controller.send("一")
+        advanceUntilIdle()
+        assertEquals("消息已排队", status())
+        repo.snapshotGenerating = false
+        controller.reload()
+        advanceUntilIdle()
+        assertEquals(null, status())
+
+        // The running turn ended before the host's answer arrived: the message is already being worked on.
+        repo.snapshotGenerating = true
+        controller.reload()
+        advanceUntilIdle()
+        sendDuring("二", "a")
+        assertEquals(null, status())
+
+        // With another message queued before it, it still waits for that one.
+        controller.send("三")
+        advanceUntilIdle()
+        sendDuring("四", "b")
+        assertEquals("消息已排队", status())
+        end("c")
+        advanceUntilIdle()
+        assertEquals(null, status())
+
+        controller.send("五")
+        advanceUntilIdle()
+        repo.emit(RemoteEventPayload(null, null, "coding.session.history.changed", JSONObject().put("sessionId", "session_a")))
+        advanceUntilIdle()
+        assertEquals(null, status())
+        controller.stop()
+    }
+
+    @Test
+    fun aRepeatedRefreshFailureStaysOnScreenUntilAReadSucceeds() = runTest {
+        val message = CodingMessage("m", CodingMessageRole.Assistant, "回复", null)
+        val failure = CodingMessagePageResult(CodingLoadState.Error, errorCode = "request_timeout")
+        val loaded = CodingMessagePageResult(CodingLoadState.Loaded, listOf(message))
+        val repo = FakeCodingConversationRepository(listOf(message)).apply {
+            pageResults = mutableListOf(loaded, failure, failure, loaded)
+        }
+        val controller = CodingConversationController("session_a", repo, this)
+        controller.start()
+        advanceUntilIdle()
+        val shown = mutableListOf<String?>()
+        val watch = launch(UnconfinedTestDispatcher(testScheduler)) {
+            controller.state.map { it.historyErrorText }.distinctUntilChanged().collect { shown += it }
+        }
+        repeat(3) {
+            controller.reload()
+            advanceUntilIdle()
+        }
+        assertEquals(listOf(null, "消息刷新失败：" + remoteErrorText("request_timeout"), null), shown)
+        watch.cancel()
+        controller.stop()
+    }
+
+    @Test
     fun aCompletionSeenInIdleHistoryCannotEndTheNextSendBeforeAcceptance() = runTest {
         val answer = CodingMessage("answer", CodingMessageRole.Assistant, "完成", null, turnId = "old")
         val compacted = CodingMessage("compact", CodingMessageRole.System, "上下文已压缩", null, turnId = "old", noticeKind = "compacted")
@@ -153,7 +354,7 @@ class CodingConversationControllerTest {
         repo.emit(late)
         advanceUntilIdle()
         assertEquals(true, controller.state.value.generating)
-        assertEquals(RemoteTaskEventAction.Ignore, tracker.handle(late))
+        assertEquals(RemoteTaskEventAction.Refresh, tracker.handle(late))
         assertEquals(RemoteTaskEventAction.Completed, tracker.handle(RemoteEventPayload(null, null, "coding.message.completed",
             JSONObject().put("sessionId", "session_a").put("turnId", "new"))))
         controller.stop()

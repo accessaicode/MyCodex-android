@@ -179,7 +179,7 @@ class AccessibilityActionContractTest {
         assertTrue(source.contains("body = visible.content"))
         assertTrue(source.contains("message, supportsThreadOperations, canOperate, onCopyMessage"))
         assertFalse(source.contains("message.content.take(120)"))
-        assertTrue(source.contains("val collapsible = message.isCollapsible()"))
+        assertTrue(source.contains("val collapsible = visible.isCollapsible()"))
         // The reader's own choice wins over how a message opens.
         assertTrue(source.contains("onExpandedChange(!expanded)"))
         assertTrue(source.contains("expanded = messageExpansion[message.id] ?: (message.id == state.latestAssistantMessageId)"))

@@ -74,6 +74,8 @@ class CodingConversationController(
     private var olderCursor: String? = null
     private var newerCursor: String? = null
     private var historyRebuildAnchorId: String? = null
+    /** How many turns still have to end before the host takes up the last message it queued. */
+    private var queuedSends = 0
     private var readingAnchorId: String? = null
     private var readerAtBottom: Boolean = true
 
@@ -98,6 +100,7 @@ class CodingConversationController(
                     knownTail = null
                     endedTurns.clear()
                     conversationEventCount += 1
+                    clearQueuedSends()
                     mutableState.value = mutableState.value.copy(
                         hasOlder = false,
                         hasNewer = false,
@@ -131,6 +134,7 @@ class CodingConversationController(
                         pendingUserMessages.filter { it.outcome != PendingSendOutcome.Uncertain }.forEach { pending ->
                             if (turn == null) pending.anonymousFinishedTurns += 1 else pending.finishedTurnKeys += turn
                         }
+                        if (queuedSends > 1) queuedSends -= 1 else clearQueuedSends()
                         mutableState.value = mutableState.value.copy(
                             generating = false,
                             stopping = false,
@@ -169,6 +173,7 @@ class CodingConversationController(
             return
         }
         val current = mutableState.value
+        val queuedBefore = queuedSends
 
         sendJob?.cancel()
         val sendGeneration = lifecycleGeneration
@@ -227,11 +232,14 @@ class CodingConversationController(
                 pending.acceptedAtMillis = nowMillis()
                 pending.queued = result.dispatchMode == "queue"
                 if (pending.text.isBlank() && pending in pendingUserMessages) scheduleAttachmentFallback(pending)
+                if (pending.queued) queuedSends = (queuedBefore + 1 - pending.finishedTurns).coerceAtLeast(0)
+                // The turn that was running before this one may end first.
+                val earlierTurns = if (current.generating && result.dispatchMode == "start") 1 else 0
                 mutableState.value = mutableState.value.copy(
                     sending = false,
                     // A terminal event can arrive before the host acknowledges the send.
-                    generating = pending.queued || (pending.finishedTurnKeys.isEmpty() && pending.anonymousFinishedTurns == 0),
-                    composerStatusText = if (pending.queued) "消息已排队" else null,
+                    generating = pending.queued || pending.finishedTurns <= earlierTurns,
+                    composerStatusText = if (pending.queued && queuedSends > 0) QueuedStatusText else null,
                     errorCode = null,
                 )
                 if (pending.queued && current.generating) onQueued()
@@ -350,7 +358,8 @@ class CodingConversationController(
                     stopping = false,
                     errorCode = null,
                 )
-                requestMessageRefresh()
+                // The host may add a line about the interruption: a reader at the end stays there.
+                reload()
                 return@launch
             }
 
@@ -401,6 +410,12 @@ class CodingConversationController(
             conversationEventCount += 1
             refreshOrNotify()
         }
+    }
+
+    private fun clearQueuedSends() {
+        queuedSends = 0
+        val shown = mutableState.value
+        if (shown.composerStatusText == QueuedStatusText) mutableState.value = shown.copy(composerStatusText = null)
     }
 
     private fun refreshOrNotify() {
@@ -560,7 +575,11 @@ class CodingConversationController(
      * the end shows it. Returns that position, or null when the page says nothing about it.
      */
     private fun noteTail(result: CodingMessagePageResult, reachesTail: Boolean, eventCountAtRequest: Long): CodingHistoryPosition? {
-        if (reachesTail && eventCountAtRequest == conversationEventCount) result.terminalTurnId?.let(::recordEnd)
+        if (reachesTail && eventCountAtRequest == conversationEventCount) {
+            result.terminalTurnId?.let(::recordEnd)
+            // Nothing runs, so nothing waits: the events that said so were missed or are still on their way.
+            if (result.generating == false) clearQueuedSends()
+        }
         val position = when {
             result.tailMessageId != null -> CodingHistoryPosition(result.tailMessageId)
             reachesTail -> CodingHistoryPosition(result.items.lastOrNull()?.id)
@@ -573,9 +592,9 @@ class CodingConversationController(
 
     private suspend fun refreshMessages(followTail: Boolean = false) = historyLock.withLock {
         val before = mutableState.value
+        // The last failure stays until this read ends, so TalkBack does not repeat it while reads keep failing.
         mutableState.value = before.copy(
             loading = true,
-            historyErrorText = null,
             errorCode = null,
         )
 
@@ -604,11 +623,12 @@ class CodingConversationController(
                     loadState = CodingLoadState.Loaded,
                     messages = messages,
                     turnNotice = previous.turnNotice?.takeUnless {
-                        it.coveredBy(messages, eventCountAtRequest == conversationEventCount && result.tailConnected && result.generating == false)
+                        it.coveredBy(messages, result.generating.takeIf { eventCountAtRequest == conversationEventCount && result.tailConnected })
                     },
                     loading = false,
                     generating = result.generating?.takeIf { eventCountAtRequest == conversationEventCount } ?: previous.generating,
                     stopping = previous.stopping && (eventCountAtRequest != conversationEventCount || result.generating != false),
+                    historyErrorText = null,
                     errorCode = null,
                     hasOlder = result.hasOlder,
                     hasNewer = result.hasNewer,
@@ -638,6 +658,7 @@ class CodingConversationController(
                 mutableState.value = mutableState.value.copy(
                     loadState = CodingLoadState.Unavailable,
                     loading = false,
+                    historyErrorText = null,
                     errorCode = null,
                 )
             }
@@ -692,7 +713,7 @@ class CodingConversationController(
             loading = true,
             loadingOlder = direction == PageDirection.Older,
             loadingNewer = direction == PageDirection.Newer,
-            historyErrorText = null,
+            historyErrorText = current.historyErrorText.takeIf { direction == PageDirection.Refresh },
             errorCode = null,
         )
         val eventCountAtRequest = conversationEventCount
@@ -710,7 +731,11 @@ class CodingConversationController(
                 loadingNewer = false,
                 errorCode = result.errorCode.takeUnless { direction == PageDirection.Refresh },
                 needsRetryLatest = direction == PageDirection.Latest,
-                historyErrorText = if (reported) "${direction.failureSubject()}失败：${remoteErrorText(code)}" else null,
+                historyErrorText = when {
+                    reported -> "${direction.failureSubject()}失败：${remoteErrorText(code)}"
+                    direction == PageDirection.Refresh -> failed.historyErrorText
+                    else -> null
+                },
             )
             return@withLock
         }
@@ -746,7 +771,9 @@ class CodingConversationController(
             // Unconfirmed local messages belong after the newest message, so they only show while the tail is loaded.
             messages = if (tailConnected) appendPendingUserMessages(merged) else merged,
             turnNotice = previous.turnNotice?.takeUnless {
-                it.coveredBy(merged, eventCountAtRequest == conversationEventCount && updatesTail && result.tailConnected && result.generating == false)
+                it.coveredBy(merged, result.generating.takeIf {
+                    eventCountAtRequest == conversationEventCount && updatesTail && result.tailConnected
+                })
             },
             loading = false,
             loadingOlder = false,
@@ -763,6 +790,7 @@ class CodingConversationController(
             restoreFocusMessageId = null,
             scrollToLatestGeneration = if (direction == PageDirection.Latest || followTail) previous.scrollToLatestGeneration + 1 else previous.scrollToLatestGeneration,
             needsRetryLatest = false,
+            historyErrorText = null,
             errorCode = null,
         )
         settleConfirmedSends(confirmed)
@@ -931,6 +959,7 @@ class CodingConversationController(
 
     private companion object {
         const val LocalUserMessageIdPrefix = "local-user-"
+        const val QueuedStatusText = "消息已排队"
         /** After this long an accepted attachment-only message stops waiting to be listed. */
         const val AttachmentSettleFallbackMillis = 5 * 60_000L
         /** How long a send waits to learn where the conversation ends. */
@@ -948,7 +977,11 @@ class CodingConversationController(
         ) {
             // Older hosts send the same event for a failure and a user interruption.
             TurnNotice(null, turnId, "legacy", "本轮已停止或失败，请在电脑端查看详情。")
-        } else previous
+        } else previous?.takeUnless {
+            // Another turn is running (old hosts send no turnStarted), or the retry got through.
+            eventType == repository.mode.event("session.updated") && turnId != null && it.turnId != null &&
+                ((it.kind == "legacy" && it.turnId != turnId) || (it.kind == "retrying" && it.turnId == turnId))
+        }
         if (kind == "failed" && id != null && previous?.id == id) return previous
         return TurnNotice(id, turnId, kind, text).takeUnless { it.coveredBy(current.messages) }
     }

@@ -249,9 +249,19 @@ enum class CodingApprovalMode {
 }
 
 data class TurnNotice(val id: String?, val turnId: String?, val kind: String, val text: String) {
-    fun coveredBy(messages: List<CodingMessage>, idleTail: Boolean = false): Boolean = messages.any {
-        it.id == id || (kind == "retrying" && turnId != null && it.turnId == turnId &&
-            (it.endsTurn() || (idleTail && it.role == CodingMessageRole.Assistant)))
+    /**
+     * The history shows this notice, or what came after it. [generating] is what the current end of the conversation
+     * says: a retry is over once nothing runs, and a notice without a kind once another turn runs.
+     */
+    fun coveredBy(messages: List<CodingMessage>, generating: Boolean? = null): Boolean {
+        if (kind == "retrying" && generating == false) return true
+        if (kind == "legacy" && generating == true && turnId != null) {
+            val latest = messages.lastOrNull { it.turnId != null }?.turnId
+            if (latest != null && latest != turnId) return true
+        }
+        return messages.any {
+            it.id == id || (kind == "retrying" && turnId != null && it.turnId == turnId && it.endsTurn())
+        }
     }
 }
 

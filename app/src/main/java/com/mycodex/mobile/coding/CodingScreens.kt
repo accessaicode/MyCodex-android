@@ -1290,9 +1290,9 @@ fun CodingMessageListPage(
     }
 
     var trackingRequested by remember(controller) { mutableStateOf(false) }
-    fun trackTask() {
+    fun trackTask(queued: Boolean = false) {
         RemoteTaskForegroundService.start(context, sessionId, mode, controller.state.value.latestAssistantMessageId,
-            deviceId, selectionGeneration, controller.lastEndedTurnId)
+            deviceId, selectionGeneration, controller.lastEndedTurnId, queued)
         trackingRequested = true
     }
 
@@ -1623,10 +1623,12 @@ fun CodingMessageListPage(
             onSend = { submittedText, attachments ->
                 // The draft's submission carries the message's operation ID across rotation and restarts.
                 val prepare = !controller.state.value.generating
+                var queued = false
                 controller.sendDraft(
                     draft, submittedText, attachments,
                     onPreparing = { if (prepare || !trackingRequested) trackTask() },
                     onQueued = {
+                        queued = true
                         RemoteTaskForegroundService.updateTracking(context, sessionId, mode, deviceId, selectionGeneration,
                             stopped = false, queued = true)
                     },
@@ -1643,6 +1645,8 @@ fun CodingMessageListPage(
                         }
                     },
                     onAccepted = {
+                        // The service may have taken the previous reply for this turn's and stopped before it began.
+                        if (controller.state.value.generating) trackTask(queued)
                         draft.clearAccepted(submittedText, attachments)
                         onMessageSent()
                     },
@@ -2195,7 +2199,7 @@ private fun CodingMessageActionRow(
         val body = ReadableMarkdown.display(message.content, message.role == CodingMessageRole.Assistant, simplifyMarkdown)
         if (body == message.content) message else message.copy(content = body)
     }
-    val collapsible = message.isCollapsible()
+    val collapsible = visible.isCollapsible()
     val accessibleText = visible.accessibilityText()
     // A truncated message says so on the bubble; its accessible text already says it.
     val expansionLabel = listOfNotNull(
